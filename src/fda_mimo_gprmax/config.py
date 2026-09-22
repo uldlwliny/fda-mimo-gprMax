@@ -55,7 +55,7 @@ def _as_float3(value: Any, name: str) -> tuple[float, float, float]:
     out = tuple(float(v) for v in value)
     if not all(np.isfinite(out)):
         raise ValidationError(f"{name} must contain finite numbers")
-    return out  # type: ignore[return-value]
+    return out[0], out[1], out[2]
 
 
 def _as_positions(value: Any, name: str) -> np.ndarray:

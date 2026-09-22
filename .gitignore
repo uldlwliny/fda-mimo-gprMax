@@ -1,16 +1,29 @@
-openspec/
+# Local simulation runs and research workspaces
+/runs/
+/output/
+/experiments/
+/openspec/
 
-experiments/
+# Python build and development products
+__pycache__/
+*.py[cod]
+*.egg-info/
+/build/
+/dist/
+/.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+/htmlcov/
 
-**/__pycache__/
-
-# FDA-MIMO-GPR application experiment heavy outputs
-# /experiments/**/runs/**
-# !experiments/_template/runs/
-# !experiments/_template/runs/.gitkeep
-# experiments/**/results/**/*.h5
-# experiments/**/results/**/*.npz
-# experiments/**/results/**/*.out
-# experiments/**/results/**/*.vti
-# experiments/**/results/**/*.vtp
-# experiments/**/results/**/*.log
+# Local environment and agent configuration
+/.env
+/.env.*
+/.mcp.json
+/.bash_profile
+/.bashrc
+/.gitconfig
+/.profile
+/.ripgreprc
+/.zprofile
+/.zshrc

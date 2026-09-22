@@ -59,7 +59,8 @@ def write_spectrum_preview(
     frequency_range = output_meta.get("frequency_range")
 
     if frequency_range is not None:
-        frequency_range = tuple(float(v) for v in frequency_range)
+        low, high = frequency_range
+        frequency_range = (float(low), float(high))
 
     diagnostic_spectrum, diagnostic_freqs = frequency_transform(
         snapshot.time_traces[0:1, 0:1, :],

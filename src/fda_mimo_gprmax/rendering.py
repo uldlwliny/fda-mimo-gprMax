@@ -229,6 +229,7 @@ def render_scenario_inputs(
         input_path.write_text(text, encoding="utf-8")
         digest = checksum_text(text)
         output_path = raw_dir / f"tx_{tx_index:03d}.out"
+        x, y, z = scenario.array.tx_positions[tx_index]
         rendered.append(
             RenderedInput(
                 tx_index=tx_index,
@@ -237,9 +238,7 @@ def render_scenario_inputs(
                 output_path=output_path,
                 waveform_id=waveform_id,
                 center_frequency=scenario.fda.frequencies[tx_index],
-                source_position=tuple(
-                    float(v) for v in scenario.array.tx_positions[tx_index].tolist()
-                ),
+                source_position=(float(x), float(y), float(z)),
                 receiver_positions=scenario.array.rx_positions.tolist(),
                 component=scenario.receiver.component,
                 excitation_path=excitation_path,

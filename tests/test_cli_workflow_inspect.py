@@ -1,6 +1,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
 
 from fda_mimo_gprmax.cli import main
 from fda_mimo_gprmax.config import load_scenario
@@ -16,6 +22,72 @@ def test_cli_workflow_dry_run_uses_variant_subdir(scenario_yaml, tmp_path, capsy
     payload = json.loads(captured.out)
     assert payload["ok"] is True
     assert payload["render_plan"]["run_dir"].endswith("target")
+
+
+@pytest.mark.parametrize("geometry_only", [False, True])
+def test_cli_workflow_and_process(
+    monkeypatch, scenario_yaml, synthetic_out_factory, tmp_path, capsys,
+    geometry_only,
+):
+    source = synthetic_out_factory("source.out")
+
+    def fake_run(command, **kwargs):
+        if not geometry_only:
+            Path(command[3]).with_suffix(".out").write_bytes(source.read_bytes())
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    scene = tmp_path / "scene"
+    args = ["workflow", str(scenario_yaml), "--run-dir", str(scene)]
+    if geometry_only:
+        args.append("--geometry-only")
+    assert main(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    run = scene / "target"
+    assert payload["run_dir"] == str(run)
+    manifest = json.loads((run / "logs/run_manifest.json").read_text())
+    assert manifest["stage"] == "complete"
+    if geometry_only:
+        assert payload["geometry_only"] is True
+        assert not (run / "processed/snapshot.h5").exists()
+        return
+
+    assert payload["diagnostics"] == {}
+    processed = tmp_path / "processed"
+    args = [
+        "process", str(scenario_yaml), "--raw-dir", str(run / "raw"),
+        "--processed-dir", str(processed), "--no-diagnostics",
+    ]
+    assert main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["diagnostics"] == {}
+    with (
+        h5py.File(run / "processed/snapshot.h5") as workflow,
+        h5py.File(processed / "snapshot.h5") as standalone,
+    ):
+        for name in ["time_traces", "frequency_tensor_raw", "frequency_tensor_cal"]:
+            np.testing.assert_array_equal(
+                workflow[f"snapshot/{name}"][...],
+                standalone[f"snapshot/{name}"][...],
+            )
+    assert main([*args, "--no-normalize"]) == 0
+    capsys.readouterr()
+    with h5py.File(processed / "snapshot.h5") as standalone:
+        assert "snapshot/frequency_tensor_cal" not in standalone
+
+
+@pytest.mark.parametrize("command", ["render", "run"])
+def test_cli_explicit_run_dir_is_variant_directory(
+    command, scenario_yaml, tmp_path, capsys,
+):
+    run = tmp_path / "variant"
+    args = [command, str(scenario_yaml), "--variant", "target", "--run-dir", str(run)]
+    if command == "run":
+        args.append("--dry-run")
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert (run / "config/generated_tx_000.in").is_file()
+    assert not (run / "target").exists()
 
 
 def _mock_real_scene(scenario_yaml, synthetic_out_factory, tmp_path):

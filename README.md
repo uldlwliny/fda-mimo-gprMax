@@ -1,75 +1,29 @@
-# FDA-MIMO-GPR gprMax Compatibility Layer
+# FDA-MIMO-GPR gprMax adapter
 
-This project adds a Python compatibility layer around gprMax for ideal co-platform TDM FDA-MIMO-GPR snapshot generation. It does not modify gprMax. Instead, it validates a scenario YAML file, renders one gprMax input file per active Tx, optionally executes gprMax, and converts receiver traces into Tx-Rx-time and Tx-Rx-frequency tensors.
+This package organizes gprMax simulations into frequency-diverse array multiple-input multiple-output ground-penetrating radar (FDA-MIMO-GPR) snapshots. Time-division multiplexing (TDM) activates one transmitter per solver run while all receivers record. The adapter generates inputs, invokes the external finite-difference time-domain (FDTD) solver, and assembles transmitter–receiver channel tensors. It does not modify upstream gprMax. See the [implementation reference](docs/reference.md) for the data flow and processing conventions.
 
-## Quick start
+## Installation
+
+Use Python 3.11 or newer in an environment with a working [gprMax installation](https://docs.gprmax.com/en/latest/). gprMax is installed separately and must support the selected Python environment.
 
 ```bash
 conda activate gprMax
 uv pip install -e '.[test]'
+fda-mimo-gprmax --version
+```
+
+The YAML `execution.executable` selects the solver command; the examples use `python -m gprMax` from the active environment. Set `execution.omp_threads` in YAML to control solver CPU parallelism. The adapter executes transmitters sequentially.
+
+## Run a target/background pair
+
+From the repository root, validate the scenario and generate inputs for inspection:
+
+```bash
 fda-mimo-gprmax validate examples/minimal_fda_mimo_scene.yaml
-fda-mimo-gprmax render examples/minimal_fda_mimo_scene.yaml
 fda-mimo-gprmax workflow examples/minimal_fda_mimo_scene.yaml --dry-run
 ```
 
-Run full gprMax simulations only after inspecting generated `.in` files.
-
-## Project directories
-
-- `examples/`: minimal reusable scenario examples for API/CLI documentation and tests.
-- `experiments/`: application-oriented experiment archives containing configs, scripts, summaries, figures, and reports.
-- `runs/`: default or temporary simulation run outputs.
-- `output/`: validation evidence and protocol-analysis artifacts.
-
-For new research experiments, copy `experiments/_template/` into `experiments/<application>/<experiment-id>/` and keep heavy run products under that experiment's `runs/` directory. Large `.out`, `.h5`, and `.npz` products are ignored by default; preserve their external storage location in `experiment.yaml` if they need long-term retention.
-
-## Structured Cole--Cole media
-
-Legacy raw gprMax material commands are still supported through `scene.materials`. For Cole--Cole five-parameter media, use the structured `media` section and let the adapter render a gprMax-compatible multi-pole Debye approximation:
-
-```yaml
-media:
-  fit:
-    n_poles: 12
-    frequency_min: 5.0e7
-    frequency_max: 1.5e8
-    num_frequencies: 256
-  materials:
-    soil:
-      model: cole_cole
-      eps_s: 30.26
-      eps_inf: 10.7
-      tau: 9.55e-12
-      alpha: 0.062
-      sigma: 0.0
-scene:
-  materials: []
-  geometry:
-    - "#box: 0 0 0 0.60 0.40 0.14 soil"
-```
-
-Try the included examples:
-
-```bash
-fda-mimo-gprmax validate examples/minimal_cole_cole_scene.yaml
-fda-mimo-gprmax render examples/minimal_cole_cole_scene.yaml --variant target
-fda-mimo-gprmax validate examples/minimal_cole_cole_catalog_scene.yaml
-```
-
-The physical model remains Cole--Cole in metadata; generated `.in` files contain only gprMax-supported `#material` and `#add_dispersion_debye` commands. Manifests and processed snapshots record the original Cole--Cole parameters, Debye poles, fit band, and approximation errors.
-
-## First-version scope
-
-- TDM-MIMO: exactly one Tx is active per generated gprMax input file.
-- FDA: each Tx index is bound to a source center frequency.
-- GPR: propagation is delegated to gprMax full-wave FDTD.
-- Primary data products are channel tensors and metadata, not B-scans or migrated images.
-
-See `docs/schema.md` for the YAML and output schema. See `docs/validation.md` for the validation evidence suite that generates automated checks plus human-readable figures and reports. See `docs/protocol_validation.md` for the V1--V8 first-stage theory validation protocol.
-
-## Real gprMax workflows and diagnostics
-
-Use the high-level workflow commands for real target/background/scatter products:
+Inspect `runs/scene_001_minimal/target/config/`, then execute and process both variants:
 
 ```bash
 fda-mimo-gprmax workflow examples/minimal_fda_mimo_scene.yaml --variant target
@@ -78,15 +32,40 @@ fda-mimo-gprmax subtract examples/minimal_fda_mimo_scene.yaml
 fda-mimo-gprmax inspect-run runs/scene_001_minimal --with-scatter
 ```
 
-With an explicit run root, `workflow --run-dir runs/pair_smoke` writes `runs/pair_smoke/<variant>/`, so target and background can be subtracted directly:
+`run` and `workflow` execute gprMax unless `--dry-run` is supplied. `--geometry-only` invokes the solver's geometry path without generating receiver traces. Use a new output directory for each acquisition to avoid overwriting existing inputs, logs, or snapshots.
 
-```bash
-fda-mimo-gprmax workflow examples/minimal_fda_mimo_scene.yaml --variant target --run-dir runs/pair_smoke --timeout 120
-fda-mimo-gprmax workflow examples/minimal_fda_mimo_scene.yaml --variant background --run-dir runs/pair_smoke --timeout 120
-fda-mimo-gprmax subtract examples/minimal_fda_mimo_scene.yaml --run-dir runs/pair_smoke
-fda-mimo-gprmax inspect-run runs/pair_smoke --with-scatter
-```
+## Choose an example
 
-`inspect-run` generates `diagnostics/run_analysis_report.md`, `run_analysis_summary.json`, CSV tables, and matplotlib figures. It distinguishes configured FDA-law evidence (`PASS-CONFIG`) from FFT spectral resolvability (`PASS-SPECTRAL` or `WARNING-SPECTRAL-UNRESOLVED`). A short quick-smoke time window can prove that the FDA law entered the input/logs even when FFT bins cannot resolve a 25 MHz step.
+The following scenarios cover the supported example workflows. Edit their YAML settings rather than adding command-line overrides for model parameters.
 
-Current scope: ideal near-co-located TDM FDA-MIMO-GPR with one active Tx and all Rx recording. The model does not include real T/R switch behavior, hardware mutual coupling, oscillator phase noise, or RF calibration errors.
+| YAML file in `examples/` | Purpose | Main setting |
+| --- | --- | --- |
+| [minimal_fda_mimo_scene.yaml](examples/minimal_fda_mimo_scene.yaml) | Target/background acquisition | Four transmitters and a lossy half-space |
+| [minimal_fda_mimo_scene_long_window.yaml](examples/minimal_fda_mimo_scene_long_window.yaml) | Longer acquisition | Finer FFT frequency spacing at higher simulation cost |
+| [minimal_cole_cole_scene.yaml](examples/minimal_cole_cole_scene.yaml) | Dispersive medium | Explicit Cole–Cole parameters |
+| [minimal_cole_cole_catalog_scene.yaml](examples/minimal_cole_cole_catalog_scene.yaml) | Catalog-based medium | Built-in material parameters with YAML overrides |
+
+## CLI and paths
+
+The table distinguishes scene-root and variant-directory arguments. Complete options are available through `fda-mimo-gprmax <command> --help`; command definitions are maintained in [cli.py](src/fda_mimo_gprmax/cli.py).
+
+| Command | Operation | Path convention |
+| --- | --- | --- |
+| `validate` | Validate YAML | No run files written |
+| `render` | Generate solver inputs | `--run-dir` is the variant directory |
+| `run` | Generate and execute inputs | `--run-dir` is the variant directory |
+| `process` | Convert receiver traces to snapshots | `--raw-dir` and `--processed-dir` |
+| `workflow` | Render, run, and process one variant | Appends `<variant>/` to `--run-dir` |
+| `subtract` | Subtract background from target | `--run-dir` is the scene root |
+| `inspect-run` | Inspect existing products and logs | Positional scene root; optional `--output` |
+
+Without an override, runs use `<output.root>/<name>/<variant>/`. Relative YAML `output.root` paths are resolved from the YAML directory; CLI paths are resolved from the working directory. The auxiliary `evidence`, `protocol`, and `protocol-real` commands remain available and are described in [Validation and diagnostics](docs/validation.md).
+
+## Repository and scope
+
+`src/fda_mimo_gprmax/` contains the adapter, `tests/` contains regression tests, and `examples/` contains reusable inputs. Generated `runs/`, `output/`, and local `experiments/` directories are ignored by Git and excluded from distribution. Keep long-lived research datasets in a separate project.
+
+The acquisition model is ideal co-platform TDM FDA-MIMO-GPR. Its primary products are channel tensors; hardware switching, oscillator phase noise, and RF calibration errors are outside the implemented model. Source-spectrum deembedding is not absolute field calibration.
+
+- [Reference](docs/reference.md): scenario configuration, processing, snapshot format, and Python API.
+- [Validation and diagnostics](docs/validation.md): local tests, package builds, run inspection, and evidence boundaries.

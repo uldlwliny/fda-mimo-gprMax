@@ -1,104 +1,79 @@
-# Validation Evidence Suite
+# Validation and diagnostics
 
-The validation evidence suite provides small, reproducible checks for the FDA-MIMO-GPR compatibility layer. It combines automated pass/fail criteria with human-readable tables, figures, JSON summaries, and a Markdown report.
+Adapter regression tests, synthetic evidence, and inspection of real solver outputs answer different questions. The following table separates their inputs and the conclusions supported by each path. Implementations are in [tests/](../tests/), [validation.py](../src/fda_mimo_gprmax/validation.py), [protocol.py](../src/fda_mimo_gprmax/protocol.py), and [inspection.py](../src/fda_mimo_gprmax/inspection.py).
 
-## Scope statement
+| Path | Input | What it establishes |
+| --- | --- | --- |
+| `pytest` | Temporary fixtures; installed waveform implementation where used | Behavior covered by the regression tests |
+| `evidence` | Synthetic traces and scenarios | Rendering, parsing, FFT, deembedding, and subtraction checks |
+| `protocol analyze` | Deterministic synthetic constructions | V1–V8 analysis and reporting behavior |
+| `workflow` followed by `inspect-run` | Solver outputs, snapshots, and logs | Run-product availability and reported diagnostics |
 
-The suite validates compatibility-layer semantics and I/O contracts:
+A successful synthetic report is not full-wave physical validation. For a real acquisition, inspect solver return codes, manifest results, coordinate evidence, source-band coverage, and numerical-dispersion warnings together.
 
-- scenario configuration semantics;
-- TDM/FDA render contract;
-- gprMax-like HDF5 receiver parsing;
-- Tx/Rx/time tensor indexing;
-- FFT frequency-axis behavior;
-- source-spectrum normalization and valid-band masking;
-- target/background subtraction compatibility checks;
-- optional real gprMax interface closure.
+## Tests and packaging
 
-It does **not** validate hardware-realistic FDA-MIMO-GPR physics, real antenna mutual coupling, T/R switch behavior, receiver saturation, oscillator phase noise, moving-platform effects, measured-data calibration, or full system manufacturability.
-
-## Run the synthetic evidence suite
+Run the default suite in the installed environment:
 
 ```bash
 conda activate gprMax
-PYTHONPATH=src fda-mimo-gprmax evidence examples/minimal_fda_mimo_scene.yaml \
-  --output-dir output/evidence/minimal \
-  --overwrite
+uv pip install -e '.[test]'
+python -m pytest -q
+ruff check src tests
+ty check --python "$CONDA_PREFIX/bin/python" src
+uv build
 ```
 
-The command exits with status `0` only when all required synthetic validation cases pass. A non-zero status preserves generated artifacts for diagnosis.
-
-## Output layout
-
-```text
-output/evidence/minimal/
-  summary.json
-  validation_report.md
-  01_render_contract/
-    render_contract_table.csv
-    render_contract_table.md
-    tx_rx_fda_grid.png
-    result.json
-  02_parser_roundtrip/
-    yt_slice_l0.csv
-    yt_index_map.png
-    result.json
-  03_fft_sanity/
-    spectrum.csv
-    peak_summary.json
-    fft_peak.png
-    result.json
-  04_normalization_sanity/
-    normalization_error.csv
-    normalization_error.png
-    result.json
-  05_background_subtraction/
-    scatter_slice_k0.csv
-    scatter_recovery.png
-    result.json
-```
-
-## Evidence cases
-
-| Case | What it checks | What the artifact shows |
-|---|---|---|
-| `01_render_contract` | One active Tx source per input, all Rx in every input, Tx-bound FDA frequencies | Tx/Rx frequency grid and render-contract table |
-| `02_parser_roundtrip` | `/rxs/rxN/<component>` maps to `Y_t[m,n,l]` correctly | Fixed time-slice index map |
-| `03_fft_sanity` | Bin-aligned sinusoid peaks at expected FFT frequency | Spectrum plot and peak summary |
-| `04_normalization_sanity` | `Y_rx = H_true * S_m` normalizes back to `H_true` on valid bands | Normalization error table/figure |
-| `05_background_subtraction` | Known scatter is recovered and incompatible axes are rejected | Scatter magnitude slice and rejection metric |
-
-## Optional real gprMax smoke validation
-
-The real gprMax smoke path is disabled by default. Enable it only when a working gprMax runtime is available and you accept the extra runtime cost:
+Tests create temporary fixtures and do not depend on archived experiments or checked-in run products. Built-in source reconstruction uses the installed gprMax waveform code. Full FDTD test paths are disabled by default; their existing opt-in switches are:
 
 ```bash
-conda activate gprMax
-PYTHONPATH=src fda-mimo-gprmax evidence examples/minimal_fda_mimo_scene.yaml \
-  --output-dir output/evidence/minimal_smoke \
-  --overwrite \
-  --include-smoke \
-  --timeout 120
+RUN_GPRMAX_INTEGRATION=1 python -m pytest -q tests/test_validation.py -m integration
+RUN_GPRMAX_PROTOCOL_INTEGRATION=1 python -m pytest -q tests/test_protocol.py -m integration
 ```
 
-Smoke validation records command lines, return codes, log paths, durations, raw-output paths, and processed snapshot artifacts. If gprMax is unavailable or fails before parseable outputs exist, the result is reported as an environment/runtime failure rather than semantic validation success.
+These integration tests include failure/reporting paths, so a passing test does not by itself assert successful solver execution. For an actual target/background acquisition, use the [README workflow](../README.md#run-a-targetbackground-pair) with a fresh scene root supplied through `--run-dir`.
 
-## Interpreting failures
+The wheel contains the Python adapter. The source distribution also includes tests, example YAML files, and these Markdown documents. Local experiments, generated runs, and agent configuration are excluded; gprMax remains a separate installation.
 
-- Render-contract failures usually indicate broken scenario expansion or input rendering.
-- Parser round-trip failures usually indicate HDF5 path/index mapping regressions.
-- FFT sanity failures usually indicate frequency-axis or transform regressions.
-- Normalization failures usually indicate source-spectrum masking or division regressions.
-- Background-subtraction failures usually indicate axis compatibility or scatter subtraction regressions.
-- Smoke failures may be caused by local gprMax installation, GPU/CPU runtime, geometry validity, or implementation errors; inspect the recorded logs before assigning cause.
+## Inspect real runs
 
-## Real gprMax validation tiers
+`inspect-run <scene-root> --with-scatter` reads existing products and writes `diagnostics/run_analysis_summary.json`, `run_analysis_report.md`, CSV tables, and figures. `--output` selects another diagnostics directory. The table lists the decision labels currently emitted by [inspect_run](../src/fda_mimo_gprmax/inspection.py); these are product-status labels rather than a comprehensive physical acceptance test.
 
-Validation outputs are separated by evidence type:
+| Decision | Current trigger |
+| --- | --- |
+| `NOT_ACCEPTED` | Neither qualifying target products nor rendered configurations are found |
+| `ACCEPTED_FOR_ENGINEERING_SMOKE` | Rendered configurations exist, or the target-only paper-mode check downgrades the result |
+| `ACCEPTED_FOR_REAL_FULLWAVE_TARGET_SNAPSHOT` | Target raw output and processed snapshot are present |
+| `ACCEPTED_FOR_TARGET_BACKGROUND_SCATTER` | Target/background raw outputs and snapshots, plus a readable scatter snapshot, are present |
 
-1. **Synthetic validation**: `fda-mimo-gprmax evidence ...` and `protocol analyze` use deterministic/synthetic evidence to validate formulas and reporting logic.
-2. **Real gprMax smoke validation**: `workflow --variant target` proves real gprMax can produce raw `.out` files and a processed target snapshot.
-3. **Target/background/scatter validation**: target and background workflows plus `subtract` produce a real scatter snapshot.
-4. **Real-run Stage-1 validation**: `inspect-run --paper-mode` or future protocol-real checks evaluate real-run V1-V4 with stricter warnings.
+### Frequency and geometry evidence
 
-Synthetic V1-V8 reports must not be described as real full-wave V1-V8 validation. Current real-run checks focus on V1-V4: FDA law, tensor integrity, MIMO geometry, and GPR physical sanity. V5-V8 require additional real baselines, sweeps, dictionary candidates, and random-medium ensembles.
+`PASS-CONFIG` checks whether the snapshot's recorded source frequencies form a linear sequence. Although the simulator supports explicit nonuniform frequency lists, this inspection rule can label them `FAIL`. `PASS-SPECTRAL` uses the stored resolution criterion: FFT spacing no greater than half the smallest nonzero FDA step. It is not an independent peak-frequency accuracy test; spectral peaks are reported separately. `WARNING-SPECTRAL-UNRESOLVED` indicates insufficient resolution under that criterion. A longer time window refines frequency spacing at higher simulation cost.
+
+Requested and solver-derived coordinates are stored separately as described in the [snapshot reference](reference.md#snapshot-format). Coordinate availability and grid quantization matter when interpreting channel phases. Numerical-dispersion risk uses the absolute phase-velocity error reported in solver logs: LOW below 2%, MODERATE from 2% to below 5%, HIGH from 5% to below 10%, and SEVERE at 10% or above. Missing log evidence should not be interpreted as measured low dispersion. See [log_analysis.py](../src/fda_mimo_gprmax/log_analysis.py).
+
+`--paper-mode` currently downgrades a target-only result when spectral resolution is insufficient or dispersion risk is HIGH/SEVERE; it does not implement a complete publication-quality validation procedure. `protocol-real <scene-root>` wraps the same inspection with target/background variants and paper mode. Its V1–V4 labels summarize frequency, tensor, coordinate, and dispersion evidence; V5–V8 remain `NOT_EVALUATED` in the current implementation.
+
+## Auxiliary evidence commands
+
+### Synthetic evidence
+
+```bash
+fda-mimo-gprmax evidence examples/minimal_fda_mimo_scene.yaml --output-dir output/evidence/check
+```
+
+The five cases check one-transmitter rendering, receiver-index parsing, a known FFT peak, source-spectrum division on valid bins, and recovery of a known background difference. Results are written to `summary.json`, `validation_report.md`, and case-specific artifacts. `--include-smoke --timeout 120` adds a real solver execution check. Exit code `2` denotes failed evidence; setup errors handled by the CLI return `1`.
+
+### Protocol compatibility commands
+
+The retained protocol checks cover source frequencies (V1), tensor structure (V2), geometry (V3), medium trends (V4), FDA degeneracy (V5), depth dependence (V6), dictionary differences (V7), and random-medium covariance (V8). Plan, analyze, and report commands operate as follows:
+
+```bash
+fda-mimo-gprmax protocol plan examples/minimal_fda_mimo_scene.yaml --output-root output/protocol/check
+fda-mimo-gprmax protocol analyze examples/minimal_fda_mimo_scene.yaml --output-root output/protocol/check
+fda-mimo-gprmax protocol report --output-root output/protocol/check
+```
+
+`protocol run` plans and reports cache status unless `--execute-real` is supplied. With that option it executes the planned gprMax scenarios; `protocol analyze` still uses its synthetic constructions rather than analyzing those full-wave products. Protocol reports include per-check `check_result.json`, `first_stage_summary.json`, and `first_stage_protocol_report.md`.
+
+The synthetic report decision requires V1–V4 to pass and V5 to reach at least warning. `--paper-mode` additionally requires two of V6–V8 to pass. `--allow-not-accepted` changes the CLI exit behavior, not the reported decision. `--overwrite` can remove an existing evidence/protocol output tree; use a dedicated directory for each evaluation.

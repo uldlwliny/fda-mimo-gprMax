@@ -1,7 +1,7 @@
 """Protocol-level first-stage validation for gprMax--FDA-MIMO-GPR.
 
 This module implements the V1--V8 structural validation protocol described in
-``docs/theory_validation_protocol.md``.  The default implementation is designed
+``docs/validation.md``.  The default implementation is designed
 for safe, fast, deterministic protocol planning and synthetic analysis; real
 full-wave gprMax execution remains explicit and opt-in.
 """
@@ -9,19 +9,18 @@ full-wave gprMax execution remains explicit and opt-in.
 from __future__ import annotations
 
 import json
-import math
 import shutil
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import h5py
 import numpy as np
 import yaml
 
 from . import __version__
-from .config import ScenarioConfig, checksum_text, load_scenario, stable_json
+from .config import ScenarioConfig, checksum_text, load_scenario
 from .rendering import render_scenario_inputs
 from .running import run_plan
 from .validation import json_safe, write_csv, write_json
@@ -501,7 +500,16 @@ def run_v3(scenario: ScenarioConfig, root: Path) -> ProtocolCheckResult:
     status = ProtocolStatus.PASS if corr > 0.5 and not copied and float(np.std(energy)) > 0 else ProtocolStatus.FAIL
     energy_fig = _write_matrix_figure(energy, paths.figures / "channel_energy_matrix.png", "V3 channel energy matrix")
     arrival_fig = _write_matrix_figure(arrival, paths.figures / "arrival_time_matrix.png", "V3 arrival time matrix")
-    plt = _mpl(); fig, ax = plt.subplots(figsize=(5, 4)); ax.scatter(path_len.ravel(), arrival.ravel()); ax.set_xlabel("Approx. bistatic path length (m)"); ax.set_ylabel("Arrival sample"); ax.set_title(f"Path-arrival correlation = {corr:.3f}"); fig.tight_layout(); scatter_fig = paths.figures / "path_length_vs_arrival_time.png"; fig.savefig(scatter_fig, dpi=160); plt.close(fig)
+    plt = _mpl()
+    fig, ax = plt.subplots(figsize=(5, 4))
+    ax.scatter(path_len.ravel(), arrival.ravel())
+    ax.set_xlabel("Approx. bistatic path length (m)")
+    ax.set_ylabel("Arrival sample")
+    ax.set_title(f"Path-arrival correlation = {corr:.3f}")
+    fig.tight_layout()
+    scatter_fig = paths.figures / "path_length_vs_arrival_time.png"
+    fig.savefig(scatter_fig, dpi=160)
+    plt.close(fig)
     metrics = {"path_arrival_correlation": corr, "energy_std": float(np.std(energy)), "copied_channels": copied}
     csv_path = write_csv(paths.reports / "mimo_geometry_metrics.csv", [{"metric": k, "value": v} for k, v in metrics.items()])
     result = ProtocolCheckResult("V3", CHECK_BY_ID["V3"].name, status, corr, "> 0.5 and channels not copied", scenario.name, scenario.checksum(), metrics=metrics, artifacts={"channel_energy_matrix.png": _relative(energy_fig, root), "arrival_time_matrix.png": _relative(arrival_fig, root), "path_length_vs_arrival_time.png": _relative(scatter_fig, root), "metrics.csv": _relative(csv_path, root)})
@@ -526,8 +534,27 @@ def run_v4(scenario: ScenarioConfig, root: Path) -> ProtocolCheckResult:
         for s, en, hf in zip(sigma, energy, hf_ratio, strict=True)
     ]
     csv_path = write_csv(paths.reports / "medium_sweep_summary.csv", rows)
-    plt = _mpl(); fig, ax = plt.subplots(figsize=(5, 4)); ax.plot(eps, delay, marker="o"); ax.set_xlabel("epsilon_r"); ax.set_ylabel("arrival/group delay proxy"); ax.set_title("V4 epsilon-delay trend"); fig.tight_layout(); eps_fig = paths.figures / "epsilon_delay_trend.png"; fig.savefig(eps_fig, dpi=160); plt.close(fig)
-    plt = _mpl(); fig, ax = plt.subplots(figsize=(5, 4)); ax.plot(sigma, energy, marker="o", label="total energy"); ax.plot(sigma, hf_ratio, marker="s", label="HF ratio"); ax.set_xlabel("sigma (S/m)"); ax.set_ylabel("normalized metric"); ax.set_title("V4 conductivity attenuation trend"); ax.legend(); fig.tight_layout(); sig_fig = paths.figures / "conductivity_attenuation_trend.png"; fig.savefig(sig_fig, dpi=160); plt.close(fig)
+    plt = _mpl()
+    fig, ax = plt.subplots(figsize=(5, 4))
+    ax.plot(eps, delay, marker="o")
+    ax.set_xlabel("epsilon_r")
+    ax.set_ylabel("arrival/group delay proxy")
+    ax.set_title("V4 epsilon-delay trend")
+    fig.tight_layout()
+    eps_fig = paths.figures / "epsilon_delay_trend.png"
+    fig.savefig(eps_fig, dpi=160)
+    plt.close(fig)
+    fig, ax = plt.subplots(figsize=(5, 4))
+    ax.plot(sigma, energy, marker="o", label="total energy")
+    ax.plot(sigma, hf_ratio, marker="s", label="HF ratio")
+    ax.set_xlabel("sigma (S/m)")
+    ax.set_ylabel("normalized metric")
+    ax.set_title("V4 conductivity attenuation trend")
+    ax.legend()
+    fig.tight_layout()
+    sig_fig = paths.figures / "conductivity_attenuation_trend.png"
+    fig.savefig(sig_fig, dpi=160)
+    plt.close(fig)
     metrics = {"epsilon_delay_correlation": eps_corr, "sigma_energy_correlation": sig_corr, "epsilon_values": eps.tolist(), "sigma_values": sigma.tolist()}
     result = ProtocolCheckResult("V4", CHECK_BY_ID["V4"].name, status, min(eps_corr, -sig_corr), "epsilon corr > 0.95 and sigma-energy corr < -0.8", scenario.name, scenario.checksum(), metrics=metrics, artifacts={"epsilon_delay_trend.png": _relative(eps_fig, root), "conductivity_attenuation_trend.png": _relative(sig_fig, root), "medium_sweep_summary.csv": _relative(csv_path, root)})
     return _write_result(paths, result, "gpr_medium_check.json")
@@ -546,7 +573,16 @@ def run_v5(scenario: ScenarioConfig, root: Path) -> ProtocolCheckResult:
     rows = [{"metric": "D_Y", "value": d_y}, {"metric": "D_Y_cal", "value": d_cal}]
     csv_path = write_csv(paths.reports / "fda_degeneracy_metrics.csv", rows)
     freqs = np.arange(kf)
-    plt = _mpl(); fig, ax = plt.subplots(figsize=(6, 4)); ax.plot(freqs, np.abs(fda[0, 0]), label="FDA Tx0"); ax.plot(freqs, np.abs(non[0, 0]), label="non-FDA Tx0"); ax.set_title("V5 FDA vs non-FDA source/response spectra proxy"); ax.legend(); fig.tight_layout(); spec_fig = paths.figures / "fda_vs_nonfda_source_spectra.png"; fig.savefig(spec_fig, dpi=160); plt.close(fig)
+    plt = _mpl()
+    fig, ax = plt.subplots(figsize=(6, 4))
+    ax.plot(freqs, np.abs(fda[0, 0]), label="FDA Tx0")
+    ax.plot(freqs, np.abs(non[0, 0]), label="non-FDA Tx0")
+    ax.set_title("V5 FDA vs non-FDA source/response spectra proxy")
+    ax.legend()
+    fig.tight_layout()
+    spec_fig = paths.figures / "fda_vs_nonfda_source_spectra.png"
+    fig.savefig(spec_fig, dpi=160)
+    plt.close(fig)
     phase_diff = np.angle(fda[:, 0, :] / non[:, 0, :])
     phase_fig = _write_matrix_figure(phase_diff, paths.figures / "fda_vs_nonfda_phase_difference.png", "V5 FDA/non-FDA phase difference", xlabel="Frequency bin", ylabel="Tx index")
     metrics = {"D_Y": d_y, "D_Y_cal": d_cal, "status_rule": "D_Y > 0.05 pass; >0.01 warning"}
@@ -565,7 +601,16 @@ def run_v6(scenario: ScenarioConfig, root: Path) -> ProtocolCheckResult:
     main = min(arrival_corr, float(np.mean(distances) / (np.std(phase_maps[0]) + 1e-9)))
     status = ProtocolStatus.PASS if arrival_corr > 0.95 and np.mean(distances) > 1e-3 else ProtocolStatus.FAIL
     csv_path = write_csv(paths.reports / "depth_frequency_coupling_metrics.csv", [{"depth_m": float(z), "arrival_time": float(a), "phase_distance_from_previous": 0.0 if i == 0 else distances[i - 1]} for i, (z, a) in enumerate(zip(depths, arrivals, strict=True))])
-    plt = _mpl(); fig, ax = plt.subplots(figsize=(5, 4)); ax.plot(depths, arrivals, marker="o"); ax.set_xlabel("Target depth (m)"); ax.set_ylabel("Arrival time proxy"); ax.set_title("V6 depth-arrival trend"); fig.tight_layout(); arr_fig = paths.figures / "depth_arrival_time_trend.png"; fig.savefig(arr_fig, dpi=160); plt.close(fig)
+    plt = _mpl()
+    fig, ax = plt.subplots(figsize=(5, 4))
+    ax.plot(depths, arrivals, marker="o")
+    ax.set_xlabel("Target depth (m)")
+    ax.set_ylabel("Arrival time proxy")
+    ax.set_title("V6 depth-arrival trend")
+    fig.tight_layout()
+    arr_fig = paths.figures / "depth_arrival_time_trend.png"
+    fig.savefig(arr_fig, dpi=160)
+    plt.close(fig)
     phase_fig = _write_matrix_figure(phase_maps[-1], paths.figures / "depth_tx_phase_map.png", "V6 Tx phase map at deepest target", xlabel="Frequency bin", ylabel="Tx index")
     metrics = {"arrival_depth_correlation": arrival_corr, "phase_structure_distances": distances}
     result = ProtocolCheckResult("V6", CHECK_BY_ID["V6"].name, status, main, "arrival corr > 0.95 and phase distance > 0", scenario.name, scenario.checksum(), metrics=metrics, artifacts={"depth_arrival_time_trend.png": _relative(arr_fig, root), "depth_tx_phase_map.png": _relative(phase_fig, root), "depth_frequency_coupling_metrics.csv": _relative(csv_path, root)})

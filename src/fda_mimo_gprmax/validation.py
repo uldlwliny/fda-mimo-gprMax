@@ -14,7 +14,7 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Sequence
 
 import h5py
 import numpy as np
@@ -576,7 +576,8 @@ def run_synthetic_validation_suite(
         try:
             results.append(case(scenario_obj, out, tolerance))
         except Exception as exc:  # keep partial suite evidence available for diagnosis
-            results.append(_failed_result(case.__name__.replace("_case", ""), exc))
+            name = getattr(case, "__name__", type(case).__name__)
+            results.append(_failed_result(name.replace("_case", ""), exc))
     suite = ValidationSuiteResult("synthetic-validation", out, tuple(results))
     summary_path = write_summary(suite)
     artifacts = {"summary": str(summary_path.relative_to(out))}

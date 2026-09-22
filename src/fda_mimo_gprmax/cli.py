@@ -8,17 +8,10 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .config import ValidationError, load_scenario
+from .config import ScenarioConfig, ValidationError, load_scenario
 from .diagnostics import write_diagnostics
 from .parsing import OutputParseError, parse_tx_outputs
 from .processing import ProcessingError, make_snapshot
-from .protocol import (
-    analyze_protocol,
-    execute_protocol_real_runs,
-    plan_protocol,
-    protocol_cache_status,
-    report_protocol,
-)
 from .rendering import render_scenario_inputs
 from .running import build_command_plan, run_plan, write_manifest
 from .serialization import write_processed_snapshot
@@ -28,7 +21,6 @@ from .validation import (
     ValidationSuiteError,
     gprmax_smoke_validation_case,
     run_synthetic_validation_suite,
-    write_json,
     write_report,
     write_summary,
 )
@@ -104,6 +96,36 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if all(r.ok for r in results) else 2
 
 
+def _process_run(
+    scenario: ScenarioConfig,
+    raw_dir: Path,
+    out_dir: Path,
+    *,
+    normalize: bool = True,
+    diagnostics: bool = True,
+) -> dict:
+    """Shared processing path for the process and workflow commands."""
+    traces = parse_tx_outputs(
+        [raw_dir / f"tx_{i:03d}.out" for i in range(scenario.nt)],
+        scenario.receiver.component,
+        expected_nrx=scenario.nr,
+    )
+    snapshot = make_snapshot(traces, scenario, normalize=normalize)
+    written = write_processed_snapshot(
+        snapshot, out_dir, export_npz=scenario.processing.export_npz
+    )
+    figures = (
+        write_diagnostics(snapshot, raw_dir.parent / "figures")
+        if scenario.processing.diagnostics and diagnostics
+        else {}
+    )
+    return {
+        "ok": True,
+        "outputs": {k: str(v) for k, v in written.items()},
+        "diagnostics": {k: str(v) for k, v in figures.items()},
+    }
+
+
 def cmd_process(args: argparse.Namespace) -> int:
     scenario = load_scenario(args.scenario)
     raw_dir = (
@@ -117,31 +139,27 @@ def cmd_process(args: argparse.Namespace) -> int:
     out_dir = (
         Path(args.processed_dir) if args.processed_dir else raw_dir.parent / "processed"
     )
-    paths = [raw_dir / f"tx_{i:03d}.out" for i in range(scenario.nt)]
-    traces = parse_tx_outputs(
-        paths, scenario.receiver.component, expected_nrx=scenario.nr
-    )
-    snapshot = make_snapshot(traces, scenario, normalize=not args.no_normalize)
-    written = write_processed_snapshot(
-        snapshot, out_dir, export_npz=scenario.processing.export_npz
-    )
-    diagnostics = {}
-    if scenario.processing.diagnostics and not args.no_diagnostics:
-        diagnostics = {
-            k: str(v)
-            for k, v in write_diagnostics(snapshot, raw_dir.parent / "figures").items()
-        }
     _print_json(
-        {
-            "ok": True,
-            "outputs": {k: str(v) for k, v in written.items()},
-            "diagnostics": diagnostics,
-        }
+        _process_run(
+            scenario,
+            raw_dir,
+            out_dir,
+            normalize=not args.no_normalize,
+            diagnostics=not args.no_diagnostics,
+        )
     )
     return 0
 
 
 def cmd_protocol(args: argparse.Namespace) -> int:
+    from .protocol import (
+        analyze_protocol,
+        execute_protocol_real_runs,
+        plan_protocol,
+        protocol_cache_status,
+        report_protocol,
+    )
+
     if args.action in {"plan", "run", "analyze"} and not args.scenario:
         raise ValidationError("protocol action requires a scenario YAML path")
     if args.action == "plan":
@@ -240,14 +258,12 @@ def cmd_workflow(args: argparse.Namespace) -> int:
         run_dir=workflow_run_dir,
         geometry_only=args.geometry_only,
     )
-    commands = [
-        build_command_plan(scenario, plan, item, geometry_only=args.geometry_only)
-        for item in plan.inputs
-    ]
-    write_manifest(
-        plan, scenario, commands, stage="dry-run" if args.dry_run else "planned"
-    )
     if args.dry_run:
+        commands = [
+            build_command_plan(scenario, plan, item, geometry_only=args.geometry_only)
+            for item in plan.inputs
+        ]
+        write_manifest(plan, scenario, commands, stage="dry-run")
         _print_json(
             {
                 "ok": True,
@@ -277,25 +293,9 @@ def cmd_workflow(args: argparse.Namespace) -> int:
         )
 
         return 0
-    traces = parse_tx_outputs(
-        [item.output_path for item in plan.inputs],
-        scenario.receiver.component,
-        expected_nrx=scenario.nr,
-    )
-    snapshot = make_snapshot(traces, scenario, normalize=True)
-    written = write_processed_snapshot(
-        snapshot, plan.processed_dir, export_npz=scenario.processing.export_npz
-    )
-    diagnostics = (
-        {k: str(v) for k, v in write_diagnostics(snapshot, plan.figures_dir).items()}
-        if scenario.processing.diagnostics
-        else {}
-    )
     _print_json(
         {
-            "ok": True,
-            "outputs": {k: str(v) for k, v in written.items()},
-            "diagnostics": diagnostics,
+            **_process_run(scenario, plan.raw_dir, plan.processed_dir),
             "run_dir": str(plan.run_dir),
         }
     )

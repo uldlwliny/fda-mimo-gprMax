@@ -42,7 +42,8 @@ def sample_gprmax_builtin_waveform(
 
     waveform = GprMaxWaveform()
     waveform.type = shape
-    waveform.amp = float(amplitude)
+    # Upstream initializes amp as an int but accepts floating-point amplitudes.
+    waveform.amp = float(amplitude)  # ty: ignore[invalid-assignment]
     waveform.freq = float(center_frequency)
 
     out = np.empty(len(time), dtype=np.float64)
