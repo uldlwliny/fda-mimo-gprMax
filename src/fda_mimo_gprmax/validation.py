@@ -10,7 +10,6 @@ from __future__ import annotations
 import csv
 import json
 import math
-import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +19,7 @@ import h5py
 import numpy as np
 
 from .config import ScenarioConfig, load_scenario
+from .diagnostics import _mpl
 from .parsing import OutputParseError, parse_tx_outputs
 from .processing import (
     ProcessingError,
@@ -122,8 +122,6 @@ class ValidationSuiteResult:
 
 def prepare_output_dir(path: str | Path, overwrite: bool = False) -> Path:
     out = Path(path).resolve()
-    if out.exists() and overwrite:
-        shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
     return out
 
@@ -168,15 +166,6 @@ def write_markdown_table(path: str | Path, rows: Sequence[dict[str, Any]]) -> Pa
         lines.append("| " + " | ".join(str(json_safe(row.get(f, ""))) for f in fields) + " |")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
-
-
-def _mpl():
-    import matplotlib
-
-    matplotlib.use("Agg", force=True)
-    import matplotlib.pyplot as plt
-
-    return plt
 
 
 def _relative_artifacts(artifacts: dict[str, Path], root: Path) -> dict[str, str]:
@@ -614,8 +603,8 @@ def gprmax_smoke_validation_case(
                 limitations=[SCOPE_LIMITATION, "Smoke validation is runtime-dependent and may fail due to environment setup."],
             )
         traces = parse_tx_outputs([item.output_path for item in plan.inputs], scenario.receiver.component, expected_nrx=scenario.nr)
-        from .processing import make_snapshot
         from .diagnostics import write_diagnostics
+        from .processing import make_snapshot
 
         snapshot = make_snapshot(traces, scenario, normalize=True)
         outputs = write_processed_snapshot(snapshot, plan.processed_dir, export_npz=scenario.processing.export_npz)

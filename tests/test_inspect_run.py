@@ -73,3 +73,12 @@ def test_paper_mode_is_stricter(tmp_path, scenario_yaml, synthetic_out_factory):
     assert result.summary["decision"] in {"ACCEPTED_FOR_ENGINEERING_SMOKE", "ACCEPTED_FOR_REAL_FULLWAVE_TARGET_SNAPSHOT"}
     data = json.loads(result.summary_path.read_text(encoding="utf-8"))
     assert "V5" in data["real_run_checks"]
+
+
+def test_missing_positions_and_partial_raw_are_not_verified(tmp_path, scenario_yaml, synthetic_out_factory):
+    scene = _write_target_scene(tmp_path, scenario_yaml, synthetic_out_factory)
+    (scene / "target/raw/tx_001.out").unlink()
+    result = inspect_run(scene)
+    assert not result.summary["coordinates"]["actual_positions_available"]
+    assert result.summary["variants"]["target"]["run_stage"] == "incomplete"
+    assert result.summary["decision"] == "NOT_ACCEPTED"

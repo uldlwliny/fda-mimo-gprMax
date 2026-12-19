@@ -155,3 +155,88 @@ def test_protocol_real_run_marker_is_opt_in(scenario_yaml, tmp_path):
     # This documents the opt-in path; full real execution is intentionally not part of the default unit-test suite.
     code = main(["protocol", "run", str(scenario_yaml), "--output-root", str(tmp_path / "real"), "--checks", "V1", "--execute-real", "--allow-not-accepted"])
     assert code in {0, 2}
+
+
+def test_overwrite_preserves_other_artifacts(scenario_yaml, tmp_path):
+    root = tmp_path / "out"
+    raw = root / "real_runs" / "tx_000.out"
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(b"keep")
+    with pytest.raises(ValueError):
+        plan_protocol(scenario_yaml, root, "V9", overwrite=True)
+    plan_protocol(scenario_yaml, root, "V1", overwrite=True)
+    assert raw.read_bytes() == b"keep"
+
+
+def test_protocol_config_roundtrip(tmp_path):
+    from dataclasses import replace
+    from fda_mimo_gprmax.config import WaveformConfig
+
+    for example in ("minimal_cole_cole_scene", "minimal_cole_cole_catalog_scene"):
+        original = load_scenario(Path(__file__).parents[1] / "examples" / f"{example}.yaml")
+        wf = WaveformConfig(mode="excitation_file", samples=(0., 1.), time=(0., 1e-10))
+        sc = replace(original, waveform=wf, fda=replace(original.fda, df=0., frequencies=(1e9,) * original.nt))
+        plan = plan_protocol(sc, tmp_path, "V1")
+        loaded = load_scenario(plan["items"][0]["config_path"])
+        assert loaded.media.materials == sc.media.materials
+        assert loaded.waveform == wf
+        assert replace(sc, waveform=replace(wf, samples=(1., 0.))).checksum() != sc.checksum()
+
+
+def test_sweeps_change_physical_inputs(scenario_yaml, tmp_path):
+    from fda_mimo_gprmax.protocol import execute_protocol_real_runs
+
+    items = plan_protocol(scenario_yaml, tmp_path, "V4,V6,V7,V8")["items"]
+    configs = {i["variant"]: load_scenario(i["config_path"]) for i in items}
+    assert "#material: 4 0.01 1 0 soil" in configs["epsilon_4"].scene.materials
+    assert "#sphere: 0.22 0.2 0.08 0.03 pec" in configs["candidate_0"].variant("target").geometry
+    assert configs["random_medium_001"].random_seed == 1001
+    with pytest.raises(ValueError, match="V6"):
+        execute_protocol_real_runs(scenario_yaml, tmp_path, "V1,V6")
+    with pytest.raises(ValueError, match="V8"):
+        execute_protocol_real_runs(scenario_yaml, tmp_path, "V8")
+    assert not (tmp_path / "real_runs").exists()
+
+
+def test_real_protocol_reuses_only_complete_tx(scenario_yaml, tmp_path, monkeypatch, synthetic_out_factory):
+    import subprocess
+    import shutil
+    from fda_mimo_gprmax.protocol import execute_protocol_real_runs
+
+    raw = synthetic_out_factory("valid.out")
+    launched = []
+    def solve(command, **kwargs):
+        source = Path(command[3])
+        launched.append(source.stem)
+        shutil.copyfile(raw, source.with_suffix(".out"))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", solve)
+    root = tmp_path / "plan"
+    first = execute_protocol_real_runs(scenario_yaml, root, "V1,V2,V3")["results"]
+    assert len(launched) == 2
+    assert [row["status"] for row in first] == ["complete", "cached", "cached"]
+    directory = Path(first[0]["run_dir"])
+    (directory / "raw/tx_001.out").unlink()
+    launched.clear()
+    execute_protocol_real_runs(scenario_yaml, root, "V1")
+    assert launched == ["generated_tx_001"]
+    (directory / "raw/tx_000.out").write_bytes(b"bad")
+    launched.clear()
+    execute_protocol_real_runs(scenario_yaml, root, "V1")
+    assert launched == ["generated_tx_000"]
+
+
+def test_shared_material_point_reuses_acquisition(scenario_yaml, tmp_path, monkeypatch, synthetic_out_factory):
+    import subprocess
+    from fda_mimo_gprmax.protocol import execute_protocol_real_runs
+    raw = synthetic_out_factory("raw.out").read_bytes()
+
+    def solve(command, **kwargs):
+        Path(command[3]).with_suffix(".out").write_bytes(raw)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", solve)
+    rows = execute_protocol_real_runs(scenario_yaml, tmp_path / "plan", "V4")["results"]
+    assert len({r["run_dir"] for r in rows}) == 5
+    assert rows[1]["raw_outputs"] == rows[4]["raw_outputs"]

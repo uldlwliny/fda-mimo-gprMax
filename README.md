@@ -12,7 +12,7 @@ uv pip install -e '.[test]'
 fda-mimo-gprmax --version
 ```
 
-The YAML `execution.executable` selects the solver command; the examples use `python -m gprMax` from the active environment. Set `execution.omp_threads` in YAML to control solver CPU parallelism. The adapter executes transmitters sequentially.
+The YAML `execution.executable` selects the solver command; the examples use `python -m gprMax` from the active environment. Set `execution.omp_threads` in YAML to control solver CPU parallelism. Transmitters run sequentially by default. For independent CPU tasks, set `execution.tx_workers` to the number of concurrent solver processes and set `execution.omp_threads` explicitly for each process.
 
 ## Run a target/background pair
 
@@ -34,6 +34,21 @@ fda-mimo-gprmax inspect-run runs/scene_001_minimal --with-scatter
 
 `run` and `workflow` execute gprMax unless `--dry-run` is supplied. `--geometry-only` invokes the solver's geometry path without generating receiver traces. Use a new output directory for each acquisition to avoid overwriting existing inputs, logs, or snapshots.
 
+### Batch runs
+
+The [long-window example](examples/minimal_fda_mimo_scene_long_window.yaml) runs two CPU processes with two OpenMP threads each. It keeps raw outputs, logs and HDF5 snapshots. To apply its batch settings to another scenario, merge these fields into the existing sections.
+
+```yaml
+execution:
+  tx_workers: 2
+  omp_threads: 2
+output:
+  export_npz: false
+  diagnostics: false
+```
+
+Each active solver needs its own grid in memory. Keep `tx_workers: 1` for GPU, MPI or inputs with shared writable files. Use `workflow ... --resume` or `run ... --resume` in the original directory to reuse verified transmitter outputs. Use a fresh directory after changing the solver installation or external files referenced by raw commands.
+
 ## Choose an example
 
 The following scenarios cover the supported example workflows. Edit their YAML settings rather than adding command-line overrides for model parameters.
@@ -52,7 +67,7 @@ The table distinguishes scene-root and variant-directory arguments. Complete opt
 | Command | Operation | Path convention |
 | --- | --- | --- |
 | `validate` | Validate YAML | No run files written |
-| `render` | Generate solver inputs | `--run-dir` is the variant directory |
+| `render` | Generate solver inputs | `--run-dir` is the variant directory. Supply `--variant` with it for multi-variant scenes. |
 | `run` | Generate and execute inputs | `--run-dir` is the variant directory |
 | `process` | Convert receiver traces to snapshots | `--raw-dir` and `--processed-dir` |
 | `workflow` | Render, run, and process one variant | Appends `<variant>/` to `--run-dir` |

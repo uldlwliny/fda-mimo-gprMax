@@ -9,8 +9,7 @@ full-wave gprMax execution remains explicit and opt-in.
 from __future__ import annotations
 
 import json
-import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -21,10 +20,10 @@ import yaml
 
 from . import __version__
 from .config import ScenarioConfig, checksum_text, load_scenario
+from .diagnostics import _mpl
 from .rendering import render_scenario_inputs
 from .running import run_plan
 from .validation import json_safe, write_csv, write_json
-
 
 MODEL_INDEPENDENT_STATEMENT = (
     "The adapter is validated through model-independent structural checks required "
@@ -237,15 +236,6 @@ def _relative(path: Path, root: Path) -> str:
         return str(path)
 
 
-def _mpl():
-    import matplotlib
-
-    matplotlib.use("Agg", force=True)
-    import matplotlib.pyplot as plt
-
-    return plt
-
-
 def _write_result(paths: ProtocolPaths, result: ProtocolCheckResult, filename: str) -> ProtocolCheckResult:
     result_path = paths.check_dir / "check_result.json"
     specific = paths.reports / filename
@@ -351,18 +341,62 @@ class ScenarioPlanItem:
 
 
 def _scenario_dict(scenario: ScenarioConfig, name: str, metadata: Mapping[str, Any], fda_df: float | None = None) -> dict[str, Any]:
-    data = scenario.normalized_dict()
+    data = scenario.executable_dict()
     data["name"] = name
     data["protocol_metadata"] = dict(metadata)
-    if fda_df is not None:
-        f0 = float(scenario.fda.f0)
-        data["fda"] = {"type": "linear", "f0": f0, "df": fda_df, "frequencies": [f0 + i * fda_df for i in range(scenario.nt)]}
+    if fda_df == 0:
+        data["fda"] = {"type": "linear", "f0": float(scenario.fda.f0), "df": 0.0}
     return data
+
+
+def _apply_sweep(data: dict, params: dict) -> str | None:
+    """Apply only unambiguous raw gprMax commands. Leave synthetic-only cases labelled."""
+    if "seed" in params:
+        data["random_seed"] = params["seed"]
+        return "no random-medium generator is configured"
+    scene = data["scene"]
+    boxes = [line.split() for line in scene["geometry"] if line.startswith("#box:")]
+    if "epsilon_r" in params or "target_depth_m" in params:
+        if len(boxes) != 1 or len(boxes[0]) != 8:
+            return "expected one isotropic #box for the half-space"
+        box = boxes[0]
+        if "epsilon_r" in params:
+            materials = scene["materials"]
+            rows = [(i, line.split()) for i, line in enumerate(materials)
+                    if line.startswith("#material:") and line.split()[-1] == box[-1]]
+            if len(rows) != 1 or len(rows[0][1]) != 6:
+                return "expected one raw #material matching the half-space"
+            index, fields = rows[0]
+            fields[1:3] = [str(params["epsilon_r"]), str(params["sigma"])]
+            materials[index] = " ".join(fields)
+            return None
+
+    if "target_depth_m" not in params and "target_position" not in params:
+        return None
+    target = data["variants"].get("target", {})
+    geometry = target.get("geometry", [])
+    spheres = [(i, line.split()) for i, line in enumerate(geometry) if line.startswith("#sphere:")]
+    if len(spheres) != 1 or len(spheres[0][1]) != 6:
+        return "expected one #sphere in the target variant"
+    index, sphere = spheres[0]
+    xyz = list(map(float, sphere[1:4]))
+    radius = float(sphere[4])
+    if "target_depth_m" in params:
+        xyz[2] = float(box[6]) - params["target_depth_m"]
+        if xyz[2] - radius < float(box[3]) or xyz[2] + radius > float(box[6]):
+            return "target depth lies outside the half-space"
+    else:
+        xyz = params["target_position"]
+    if any(x < radius or x + radius > end for x, end in zip(xyz, data["domain"]["size"], strict=True)):
+        return "target sphere lies outside the domain"
+    sphere[1:4] = [format(x, ".12g") for x in xyz]
+    geometry[index] = " ".join(sphere)
+    return None
 
 
 def write_scenario_config(path: Path, data: Mapping[str, Any]) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = yaml.safe_dump(json_safe(dict(data)), sort_keys=True, allow_unicode=True)
+    text = yaml.safe_dump(json_safe(dict(data)), sort_keys=False, allow_unicode=True)
     path.write_text(text, encoding="utf-8")
     return checksum_text(text)
 
@@ -376,6 +410,10 @@ def materialize_scenario_plan(scenario: ScenarioConfig, output_root: str | Path,
         paths = protocol_paths(root, check_id)
         name = f"protocol_{check_id.lower()}_{family}_{variant}"
         data = _scenario_dict(scenario, name, {"family": family, "variant": variant, **metadata}, fda_df=fda_df)
+        reason = _apply_sweep(data, metadata)
+        if reason:
+            metadata["unsupported"] = reason
+            data["protocol_metadata"]["unsupported"] = reason
         cfg = paths.configs / f"{name}.yaml"
         digest = write_scenario_config(cfg, data)
         items.append(ScenarioPlanItem(name, family, variant, (check_id,), cfg, paths.processed / "snapshot.h5", digest, metadata))
@@ -384,7 +422,7 @@ def materialize_scenario_plan(scenario: ScenarioConfig, output_root: str | Path,
         for c in [cid for cid in ["V1", "V2", "V3"] if cid in check_ids]:
             add(c, "A", "fda_target", {"description": "homogeneous half-space + single target"})
         if "V5" in check_ids:
-            add("V5", "A", "fda_target", {"delta_f": scenario.fda.df}, fda_df=scenario.fda.df)
+            add("V5", "A", "fda_target", {"delta_f": scenario.fda.df})
             add("V5", "A", "nonfda_target", {"delta_f": 0.0}, fda_df=0.0)
     if "V4" in check_ids:
         for eps in [4, 6, 9]:
@@ -393,11 +431,11 @@ def materialize_scenario_plan(scenario: ScenarioConfig, output_root: str | Path,
             add("V4", "B", f"sigma_{sigma:g}", {"epsilon_r": 6, "sigma": sigma})
     if "V6" in check_ids:
         for depth in [0.30, 0.45, 0.60, 0.75]:
-            add("V6", "C", f"depth_{depth:.2f}", {"target_depth_m": depth, "delta_f": scenario.fda.df}, fda_df=scenario.fda.df)
+            add("V6", "C", f"depth_{depth:.2f}", {"target_depth_m": depth, "delta_f": scenario.fda.df})
         add("V6", "C", "nonfda_control", {"delta_f": 0.0}, fda_df=0.0)
     if "V7" in check_ids:
         for i, x in enumerate([0.22, 0.28, 0.34, 0.40]):
-            add("V7", "dictionary", f"candidate_{i}", {"target_position": [x, 0.20, 0.08], "delta_f": scenario.fda.df}, fda_df=scenario.fda.df)
+            add("V7", "dictionary", f"candidate_{i}", {"target_position": [x, 0.20, 0.08], "delta_f": scenario.fda.df})
             add("V7", "dictionary", f"candidate_{i}_nonfda", {"target_position": [x, 0.20, 0.08], "delta_f": 0.0}, fda_df=0.0)
     if "V8" in check_ids:
         for seed in range(6):
@@ -676,31 +714,17 @@ CHECK_RUNNERS = {"V1": run_v1, "V2": run_v2, "V3": run_v3, "V4": run_v4, "V5": r
 def analyze_protocol(scenario: ScenarioConfig | str | Path, output_root: str | Path, checks: Sequence[str] | str | None = None, paper_mode: bool = False, overwrite: bool = False) -> ProtocolSuiteResult:
     scenario_obj = load_scenario(scenario) if isinstance(scenario, (str, Path)) else scenario
     root = Path(output_root).resolve()
-    if overwrite and root.exists():
-        shutil.rmtree(root)
-    root.mkdir(parents=True, exist_ok=True)
     check_ids = normalize_check_ids(checks)
     materialize_scenario_plan(scenario_obj, root, check_ids)
     results = tuple(CHECK_RUNNERS[check_id](scenario_obj, root) for check_id in check_ids)
-    decision = first_stage_decision(results, paper_mode=paper_mode)
-    suite = ProtocolSuiteResult(root, results, decision)
-    summary = write_protocol_summary(suite)
-    report = write_protocol_report(suite)
-    suite = ProtocolSuiteResult(root, results, decision, {"summary": _relative(summary, root), "report": _relative(report, root)})
-    write_protocol_summary(suite)
-    return suite
+    return _finish_report(root, results, paper_mode)
 
 
 def plan_protocol(scenario: ScenarioConfig | str | Path, output_root: str | Path, checks: Sequence[str] | str | None = None, overwrite: bool = False) -> dict[str, Any]:
     scenario_obj = load_scenario(scenario) if isinstance(scenario, (str, Path)) else scenario
     root = Path(output_root).resolve()
-    if overwrite and root.exists():
-        shutil.rmtree(root)
-    root.mkdir(parents=True, exist_ok=True)
     check_ids = normalize_check_ids(checks)
     items = materialize_scenario_plan(scenario_obj, root, check_ids)
-    for check_id in check_ids:
-        protocol_paths(root, check_id)
     plan = {"mode": "plan", "scenario": scenario_obj.name, "checks": check_ids, "output_root": str(root), "num_items": len(items), "items": [item.to_dict() for item in items]}
     write_json(root / "protocol_plan.json", plan)
     return json_safe(plan)
@@ -720,15 +744,35 @@ def execute_protocol_real_runs(scenario: ScenarioConfig | str | Path, output_roo
     items = materialize_scenario_plan(scenario_obj, root, checks)
     results: list[dict[str, Any]] = []
     for item in items:
-        run_root = root / "real_runs" / item.scenario_id
-        existing = sorted((run_root / "raw").glob("tx_*.out")) if run_root.exists() else []
-        if existing and not force:
-            results.append({"scenario_id": item.scenario_id, "status": "cached", "raw_outputs": [str(p) for p in existing], "config_path": str(item.config_path)})
-            continue
+        if "unsupported" in item.metadata:
+            raise ValueError(f"{item.check_ids[0]} {item.variant}: {item.metadata['unsupported']}")
+    completed = {}
+    for item in items:
         sc = load_scenario(item.config_path)
-        plan = render_scenario_inputs(sc, variant_name=sc.variants[0].name, run_dir=run_root)
-        run_results = run_plan(sc, plan, timeout=timeout)
-        results.append({"scenario_id": item.scenario_id, "status": "complete" if all(r.ok for r in run_results) else "failed", "config_path": str(item.config_path), "run_dir": str(run_root), "results": [r.to_dict() for r in run_results]})
+        # Only the generated title changes for shared acquisitions.
+        acquisition = replace(sc, name="").normalized_json()
+        key = item.scenario_id
+        if item.check_ids[0] in {"V2", "V3"}:
+            key = key.replace(item.check_ids[0].lower(), "v1", 1)
+        run_root = root / "real_runs" / key
+        if acquisition in completed:
+            run_root, run_results = completed[acquisition]
+            status = "cached"
+        else:
+            sc = replace(sc, name=key)
+            variant = next((v.name for v in sc.variants if v.name == "target"), sc.variants[0].name)
+            plan = render_scenario_inputs(sc, variant, run_root, record_manifest=False)
+            run_results = run_plan(sc, plan, timeout=timeout, resume=not force)
+            status = "failed"
+            if len(run_results) == sc.nt and all(r.ok for r in run_results):
+                completed[acquisition] = (run_root, run_results)
+                status = "cached" if all(r.cached for r in run_results) else "complete"
+        results.append({
+            "scenario_id": item.scenario_id, "status": status,
+            "config_path": str(item.config_path), "run_dir": str(run_root),
+            "raw_outputs": [str(r.output_path) for r in run_results if r.ok],
+            "results": [r.to_dict() for r in run_results],
+        })
     payload = {"mode": "run", "execute_real": True, "output_root": str(root), "num_items": len(items), "results": results}
     write_json(root / "protocol_real_run_manifest.json", payload)
     return json_safe(payload)
@@ -776,11 +820,16 @@ def load_protocol_results(output_root: str | Path, checks: Sequence[str] | str |
 def report_protocol(output_root: str | Path, checks: Sequence[str] | str | None = None, paper_mode: bool = False) -> ProtocolSuiteResult:
     root = Path(output_root).resolve()
     results = load_protocol_results(root, checks)
+    return _finish_report(root, results, paper_mode)
+
+
+def _finish_report(root, results, paper_mode):
     decision = first_stage_decision(results, paper_mode=paper_mode)
     suite = ProtocolSuiteResult(root, results, decision)
-    summary = write_protocol_summary(suite)
     report = write_protocol_report(suite)
-    suite = ProtocolSuiteResult(root, results, decision, {"summary": _relative(summary, root), "report": _relative(report, root)})
+    suite = ProtocolSuiteResult(root, results, decision, {
+        "summary": "first_stage_summary.json", "report": _relative(report, root)
+    })
     write_protocol_summary(suite)
     return suite
 

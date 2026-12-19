@@ -11,8 +11,9 @@ from typing import Any, Iterable
 import h5py
 import numpy as np
 
+from .diagnostics import _mpl
 from .log_analysis import collect_run_log_summaries, summarize_numerical_dispersion
-
+from .serialization import read_json_dataset
 
 DECISIONS = [
     "NOT_ACCEPTED",
@@ -33,54 +34,38 @@ class InspectRunResult:
         return {"summary": str(self.summary_path), "report": str(self.report_path), "decision": self.summary.get("decision"), "ok": self.summary.get("decision") != "NOT_ACCEPTED"}
 
 
-def _mpl():
-    import matplotlib
-
-    matplotlib.use("Agg", force=True)
-    import matplotlib.pyplot as plt
-
-    return plt
-
-
-def _json_from_dataset(h5: h5py.File, path: str, default: Any = None) -> Any:
-    if path not in h5:
-        return default
-    raw = h5[path][()]
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8", errors="replace")
-    try:
-        return json.loads(str(raw))
-    except json.JSONDecodeError:
-        return default
-
-
 def _read_snapshot(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     with h5py.File(path, "r") as h5:
-        out: dict[str, Any] = {
-            "path": str(path),
-            "time_traces": h5["/snapshot/time_traces"][...] if "/snapshot/time_traces" in h5 else None,
-            "frequency_tensor_raw": h5["/snapshot/frequency_tensor_raw"][...] if "/snapshot/frequency_tensor_raw" in h5 else None,
-            "frequency_tensor_cal": h5["/snapshot/frequency_tensor_cal"][...] if "/snapshot/frequency_tensor_cal" in h5 else None,
-            "source_spectra": h5["/snapshot/source_spectra"][...] if "/snapshot/source_spectra" in h5 else None,
-            "valid_band_mask": h5["/snapshot/valid_band_mask"][...] if "/snapshot/valid_band_mask" in h5 else None,
-            "time": h5["/axis/time"][...] if "/axis/time" in h5 else None,
-            "frequencies": h5["/axis/frequencies"][...] if "/axis/frequencies" in h5 else None,
-            "fda_center_frequencies": h5["/axis/fda_center_frequencies"][...] if "/axis/fda_center_frequencies" in h5 else None,
-            "tx_positions": h5["/axis/tx_positions"][...] if "/axis/tx_positions" in h5 else None,
-            "rx_positions": h5["/axis/rx_positions"][...] if "/axis/rx_positions" in h5 else None,
-            "tx_positions_requested": h5["/axis/tx_positions_requested"][...] if "/axis/tx_positions_requested" in h5 else None,
-            "rx_positions_requested": h5["/axis/rx_positions_requested"][...] if "/axis/rx_positions_requested" in h5 else None,
-            "tx_positions_actual": h5["/axis/tx_positions_actual"][...] if "/axis/tx_positions_actual" in h5 else None,
-            "rx_positions_actual": h5["/axis/rx_positions_actual"][...] if "/axis/rx_positions_actual" in h5 else None,
-            "domain": h5["/scene/domain"][...] if "/scene/domain" in h5 else None,
-            "grid_spacing": h5["/scene/grid_spacing"][...] if "/scene/grid_spacing" in h5 else None,
-            "metadata": _json_from_dataset(h5, "/metadata/config", {}),
-            "run_evidence": _json_from_dataset(h5, "/metadata/run_evidence", {}),
-            "processing_metrics": _json_from_dataset(h5, "/metadata/processing_metrics", {}),
-            "numerical_dispersion": _json_from_dataset(h5, "/metadata/numerical_dispersion", {}),
-        }
+        yt = h5.get("snapshot/time_traces")
+        yf = h5.get("snapshot/frequency_tensor_raw")
+        cal = h5.get("snapshot/frequency_tensor_cal")
+        tensor = {}
+        if yt is not None:
+            energy, peaks = [], []
+            for traces in yt:
+                energy.append(np.linalg.norm(traces, axis=-1).tolist())
+                peaks.append(np.argmax(np.abs(traces), axis=-1).tolist())
+            tensor = {
+                "time_traces_shape": list(yt.shape),
+                "frequency_tensor_raw_shape": list(yf.shape) if yf is not None else None,
+                "frequency_tensor_cal_shape": list(cal.shape) if cal is not None else None,
+                "nan_count_cal": sum(int(np.isnan(row).sum()) for row in cal) if cal is not None else 0,
+                "channel_energy": energy,
+                "peak_time_index": peaks,
+            }
+        out: dict[str, Any] = {"path": str(path), "tensor": tensor}
+        for key in (
+            "snapshot/source_spectra", "snapshot/valid_band_mask", "axis/time",
+            "axis/frequencies", "axis/fda_center_frequencies", "axis/tx_positions_requested",
+            "axis/rx_positions_requested", "axis/tx_positions_actual", "axis/rx_positions_actual",
+            "scene/grid_spacing", "metadata/actual_positions_available",
+        ):
+            if key in h5:
+                out[key.split("/")[-1]] = h5[key][()]
+        for name in ("processing_metrics", "numerical_dispersion", "run_evidence"):
+            out[name] = read_json_dataset(h5, f"metadata/{name}", {})
     return out
 
 
@@ -88,7 +73,7 @@ def _read_scatter(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     with h5py.File(path, "r") as h5:
-        summary = _json_from_dataset(h5, "/metadata/subtraction_summary", {})
+        summary = read_json_dataset(h5, "/metadata/subtraction_summary", {})
         return {
             "path": str(path),
             "time_traces_shape": list(h5["/scatter/time_traces"].shape) if "/scatter/time_traces" in h5 else None,
@@ -104,26 +89,31 @@ def _variant_summary(scene_dir: Path, variant: str) -> tuple[dict[str, Any], dic
     snapshot_path = vdir / "processed" / "snapshot.h5"
     snapshot = _read_snapshot(snapshot_path)
     logs = collect_run_log_summaries(vdir / "logs") if (vdir / "logs").exists() else []
-    if snapshot is not None and raw_files:
-        stage = "real"
-    elif config_files or (vdir / "logs" / "run_manifest.json").exists():
+    tensor = snapshot["tensor"] if snapshot else {}
+    manifest = vdir / "logs/run_manifest.json"
+    if snapshot:
+        nt = tensor["time_traces_shape"][0] if tensor else 0
+        complete = nt > 0 and {p.name for p in raw_files} == {f"tx_{i:03d}.out" for i in range(nt)}
+        if complete and manifest.exists():
+            try:
+                run = json.loads(manifest.read_text())
+                results = run.get("results", [])
+                hashes = {r["tx_index"]: r["sha256"] for r in snapshot["run_evidence"].get("raw_output_checksums", [])}
+                complete = (
+                    run.get("stage") == "complete" and len(results) == nt
+                    and {r["tx_index"] for r in results} == set(range(nt))
+                    and all(r["ok"] and not r.get("geometry_only") and
+                            (not hashes or r["output_checksum"] == hashes[r["tx_index"]]) for r in results)
+                )
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                complete = False
+        stage = "real" if complete else "incomplete"
+    elif config_files or manifest.exists():
         stage = "dry-run"
     elif vdir.exists():
         stage = "incomplete"
     else:
         stage = "absent"
-    tensor = {}
-    if snapshot and snapshot.get("time_traces") is not None:
-        yt = snapshot["time_traces"]
-        yf = snapshot["frequency_tensor_raw"]
-        tensor = {
-            "time_traces_shape": list(yt.shape),
-            "frequency_tensor_raw_shape": list(yf.shape) if yf is not None else None,
-            "frequency_tensor_cal_shape": list(snapshot["frequency_tensor_cal"].shape) if snapshot.get("frequency_tensor_cal") is not None else None,
-            "nan_count_cal": int(np.isnan(snapshot["frequency_tensor_cal"]).sum()) if snapshot.get("frequency_tensor_cal") is not None else 0,
-            "channel_energy": np.linalg.norm(yt, axis=2).tolist(),
-            "peak_time_index": np.argmax(np.abs(yt), axis=2).astype(int).tolist(),
-        }
     summary = {
         "path": str(vdir),
         "has_raw": bool(raw_files),
@@ -193,7 +183,10 @@ def _coordinate_summary(snapshot: dict[str, Any] | None) -> dict[str, Any]:
     grid = snapshot.get("grid_spacing")
     grid_min = float(np.nanmin(grid)) if grid is not None and np.asarray(grid).size else None
     return {
-        "actual_positions_available": act_tx is not None and act_rx is not None,
+        "actual_positions_available": (
+            bool(snapshot["actual_positions_available"]) and act_tx is not None and act_rx is not None
+            if "actual_positions_available" in snapshot else None
+        ),
         "max_requested_actual_tx_error_m": max_tx,
         "max_requested_actual_rx_error_m": max_rx,
         "grid_quantization_warning": bool((max_tx or 0.0) > 1e-9 or (max_rx or 0.0) > 1e-9),
@@ -227,10 +220,9 @@ def _write_artifacts(summary: dict[str, Any], snapshots: dict[str, dict[str, Any
     tables = out_dir / "tables"
     figures = out_dir / "figures"
     target = snapshots.get("target") or next((s for s in snapshots.values() if s), None)
-    if target and target.get("time_traces") is not None:
-        yt = target["time_traces"]
-        energy = np.linalg.norm(yt, axis=2)
-        peak_idx = np.argmax(np.abs(yt), axis=2)
+    if target and target["tensor"]:
+        energy = np.asarray(target["tensor"]["channel_energy"])
+        peak_idx = np.asarray(target["tensor"]["peak_time_index"])
         time = target.get("time")
         peak_time = time[peak_idx] if time is not None else peak_idx
         _write_csv(tables / "channel_energy_matrix.csv", [["tx/rx", *range(energy.shape[1])], *[[i, *row] for i, row in enumerate(energy)]])
@@ -329,13 +321,13 @@ def inspect_run(scene_run_dir: str | Path, variants: list[str] | None = None, wi
     tensor = variant_summaries.get("target", {}).get("tensor", {})
     dispersion = (target_snapshot or {}).get("numerical_dispersion") or variant_summaries.get("target", {}).get("numerical_dispersion", {})
 
-    target_complete = bool(variant_summaries.get("target", {}).get("has_raw") and variant_summaries.get("target", {}).get("has_processed"))
-    background_complete = bool(variant_summaries.get("background", {}).get("has_raw") and variant_summaries.get("background", {}).get("has_processed"))
+    target_complete = variant_summaries.get("target", {}).get("run_stage") == "real"
+    background_complete = variant_summaries.get("background", {}).get("run_stage") == "real"
     scatter_complete = scatter is not None
     decision = "NOT_ACCEPTED"
     if target_complete:
         decision = "ACCEPTED_FOR_REAL_FULLWAVE_TARGET_SNAPSHOT"
-    elif any(v.get("has_config") for v in variant_summaries.values()):
+    elif not snapshots.get("target") and any(v.get("has_config") for v in variant_summaries.values()):
         decision = "ACCEPTED_FOR_ENGINEERING_SMOKE"
     if target_complete and background_complete and scatter_complete:
         decision = "ACCEPTED_FOR_TARGET_BACKGROUND_SCATTER"

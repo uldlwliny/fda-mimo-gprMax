@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .config import WaveformConfig
+from .config import ScenarioConfig, WaveformConfig
 
 
 class SourceWaveformError(RuntimeError):
@@ -109,3 +109,15 @@ def sample_waveform(
         )
 
     raise SourceWaveformError(f"unsupported waveform mode: {waveform.mode}")
+
+
+def sample_sources(
+    scenario: ScenarioConfig, time: np.ndarray, dt: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample distinct waveforms once and retain the original Tx ordering."""
+    centers, indices = np.unique(scenario.fda.frequencies, return_inverse=True)
+    samples = np.empty((len(centers), len(time)), dtype=np.float64)
+    for row, center in zip(samples, centers, strict=True):
+        row[:] = sample_waveform(scenario.waveform, float(center), time, dt)
+    samples[:, time > scenario.time.window] = 0
+    return samples, indices

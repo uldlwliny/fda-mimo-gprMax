@@ -2,8 +2,8 @@ name: scene_001_minimal_long_window
 random_seed: 20260606
 output:
   root: ../runs
-  export_npz: true
-  diagnostics: true
+  export_npz: false
+  diagnostics: false
   valid_band_threshold: 0.001
   eta: 1.0e-12
   frequency_range: [0.0, 1.0e9]
@@ -60,5 +60,6 @@ variants:
 
 execution:
   executable: ["python", "-m", "gprMax"]
-  omp_threads: 4
+  tx_workers: 2
+  omp_threads: 2
   failure_policy: stop

@@ -57,3 +57,15 @@ def test_write_processed_snapshot_and_diagnostics(scenario_yaml, synthetic_out_f
     diag = write_diagnostics(snapshot, tmp_path / "figures")
     assert diag["summary"].exists()
     assert diag["trace_preview"].exists()
+
+
+def test_h5_lossless_shuffle_and_aliases(scenario_yaml, synthetic_out_factory, tmp_path):
+    snapshot, _ = _snapshot(scenario_yaml, synthetic_out_factory)
+    path = write_snapshot_h5(snapshot, tmp_path / "test.h5")
+    with h5py.File(path) as h5:
+        for name in ("time_traces", "frequency_tensor_raw", "frequency_tensor_deembedded"):
+            ds = h5["snapshot"][name]
+            assert ds.shuffle and ds.compression == "gzip"
+            np.testing.assert_array_equal(ds[...], getattr(snapshot, name))
+        assert h5["metadata/config"].id == h5["metadata/config_yaml"].id
+        assert h5["snapshot/frequency_tensor_cal"].id == h5["snapshot/frequency_tensor_deembedded"].id

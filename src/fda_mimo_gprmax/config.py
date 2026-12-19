@@ -362,6 +362,8 @@ class WaveformConfig:
             "identifier_prefix": self.identifier_prefix,
             "num_samples": len(self.samples),
             "has_time": bool(self.time),
+            **({"samples_checksum": checksum_text(stable_json([self.samples, self.time]))}
+               if self.mode == "excitation_file" else {}),
         }
 
 
@@ -451,6 +453,7 @@ class ExecutionConfig:
     mpi: int | None = None
     omp_threads: int | None = None
     failure_policy: str = "stop"
+    tx_workers: int = 1
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any] | None) -> "ExecutionConfig":
@@ -464,6 +467,11 @@ class ExecutionConfig:
         gpu = tuple(int(v) for v in data.get("gpu", []))
         mpi = data.get("mpi")
         omp = data.get("omp_threads")
+        workers = data.get("tx_workers", 1)
+        if type(workers) is not int or workers < 1:
+            raise ValidationError("execution.tx_workers must be a positive integer")
+        if workers > 1 and (gpu or mpi is not None or not omp or int(omp) < 1):
+            raise ValidationError("parallel Tx requires CPU execution and explicit positive omp_threads")
         policy = str(data.get("failure_policy", "stop")).lower()
         if policy not in {"stop", "continue"}:
             raise ValidationError("execution.failure_policy must be stop or continue")
@@ -474,6 +482,7 @@ class ExecutionConfig:
             mpi=None if mpi is None else int(mpi),
             omp_threads=None if omp is None else int(omp),
             failure_policy=policy,
+            tx_workers=workers,
         )
 
     def command_suffix(self) -> list[str]:
@@ -493,6 +502,7 @@ class ExecutionConfig:
             "mpi": self.mpi,
             "omp_threads": self.omp_threads,
             "failure_policy": self.failure_policy,
+            "tx_workers": self.tx_workers,
         }
 
 
@@ -861,11 +871,6 @@ class ScenarioConfig:
             domain,
             grid,
         )
-        array = ArrayConfig.from_mapping(data["array"])
-        fda = FDAConfig.from_mapping(
-            data["fda"],
-            array.nt,
-        )
         waveform = WaveformConfig.from_mapping(data.get("waveform"))
 
         if waveform.mode == "excitation_file":
@@ -887,7 +892,6 @@ class ScenarioConfig:
                     "schedule safely"
                 )
 
-        output = data.get("output", {}) or {}
         media = MediaConfig.from_mapping(
             data.get("media"),
             fda=fda,
@@ -951,6 +955,21 @@ class ScenarioConfig:
             "execution": self.execution.metadata(),
             "output": {"root": str(self.output_root), **self.processing.metadata()},
         }
+
+    def executable_dict(self) -> dict[str, Any]:
+        """Rebuild editable YAML fields from the current model, including derived scenarios."""
+        data = self.normalized_dict()
+        data["media"] = {
+            "fit": self.media.fit.metadata(),
+            "use_default_catalog": self.media.use_default_catalog,
+            "materials": {m.material_id: m.to_dict() for m in self.media.materials},
+        }
+        data["variants"] = {
+            v.name: {**v.metadata, "geometry": list(v.geometry)} for v in self.variants
+        }
+        if self.waveform.mode == "excitation_file":
+            data["waveform"].update(samples=list(self.waveform.samples), time=list(self.waveform.time))
+        return data
 
     def normalized_json(self) -> str:
         return stable_json(self.normalized_dict())

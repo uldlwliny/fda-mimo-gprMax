@@ -130,3 +130,14 @@ def test_geometry_view_requires_geometry_only(scenario_yaml, tmp_path):
     )
     assert "--geometry-only" in geometry.geometry_only_command_hint
     assert "#geometry_view:" in geometry.inputs[0].input_path.read_text()
+
+
+def test_disk_manifest_stores_shared_geometry_once(scenario_yaml, tmp_path):
+    import json
+
+    sc = load_scenario(scenario_yaml)
+    plan = render_scenario_inputs(sc, run_dir=tmp_path / "shared")
+    disk = json.loads((plan.logs_dir / "run_manifest.json").read_text())["render_plan"]
+    assert disk["receiver_positions"] == sc.array.rx_positions.tolist()
+    assert all("receiver_positions" not in item for item in disk["inputs"])
+    assert plan.to_manifest()["inputs"][0]["receiver_positions"] == disk["receiver_positions"]

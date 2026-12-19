@@ -13,7 +13,7 @@ The required sections are `domain`, `grid`, `time`, `array`, and `fda`. Other se
 | `grid.spacing` | Cell dimensions `[dx, dy, dz]` | Required |
 | `time.window` | Acquisition duration | Required |
 | `array.tx_positions` | Transmitter coordinates `[Nt, 3]` | Required |
-| `array.mode` | Receiver geometry rule | `strict`; see below |
+| `array.mode` | Receiver geometry rule | `explicit`; see below |
 | `fda` | Transmitter source-frequency schedule | Linear law or explicit list |
 | `scene.materials`, `scene.geometry` | Shared raw gprMax commands | Empty lists |
 | `variants` | Variant-specific geometry appended to the scene | Target/background geometry can be supplied separately |
@@ -40,7 +40,11 @@ With `media.use_default_catalog: true`, a material may select `from_catalog: S1`
 
 ### Execution and processing
 
-`execution.executable` accepts a command list or string. `omp_threads` sets `OMP_NUM_THREADS`; `gpu`, `mpi`, and `extra_args` supply solver arguments. `failure_policy` is `stop` or `continue`. Transmitters are scheduled sequentially, and `--timeout` limits each solver subprocess. Execution behavior is defined in [running.py](../src/fda_mimo_gprmax/running.py).
+`execution.executable` accepts a command list or string. `omp_threads` sets `OMP_NUM_THREADS` per solver process. `gpu`, `mpi`, and `extra_args` supply solver arguments. The default `tx_workers: 1` schedules transmitters sequentially. Larger values require CPU execution and a positive explicit thread count. Geometry-only runs stay serial.
+
+`--timeout` applies to each subprocess. A timeout records `timed_out: true` and return code 124. With `failure_policy: stop` the adapter stops dispatching after an observed failure and collects in-flight results. With `continue` it runs the remaining transmitters. The manifest lists results in Tx order. On disk, shared requested coordinates are stored once at `render_plan.receiver_positions`. Python `plan.to_manifest()` and CLI render output retain the per-input field.
+
+`run --resume` and `workflow --resume` check prior success, rendered input and excitation, solver command and configured environment, raw checksum and receiver layout for each Tx. For Python use `render_scenario_inputs(..., record_manifest=False)` followed by `run_plan(..., resume=True)` so the previous manifest survives rendering. Independent processing verifies the outputs against the completed manifest when one exists. Raw directories without a manifest remain readable. See [running.py](../src/fda_mimo_gprmax/running.py).
 
 The following output settings distinguish scientific processing from diagnostic plotting. Their implementation is in [processing.py](../src/fda_mimo_gprmax/processing.py) and [diagnostics.py](../src/fda_mimo_gprmax/diagnostics.py).
 
@@ -62,7 +66,7 @@ Each variant directory contains `config/` for generated inputs, `raw/tx_000.out`
 
 ### Snapshot format
 
-The table lists the principal HDF5 datasets. `Nt` and `Nr` are transmitter and receiver counts, `Lt` is the time-sample count, and `Kf` is the retained frequency-bin count. Dataset definitions are maintained in [serialization.py](../src/fda_mimo_gprmax/serialization.py).
+Snapshot and scatter tensors use lossless byte shuffling and gzip compression. In a snapshot, `metadata/config_yaml` links to the same JSON dataset as `metadata/config`. The table lists the principal HDF5 datasets. `Nt` and `Nr` are transmitter and receiver counts, `Lt` is the time-sample count, and `Kf` is the retained frequency-bin count. Dataset definitions are maintained in [serialization.py](../src/fda_mimo_gprmax/serialization.py).
 
 | Dataset | Shape and stored type | Meaning |
 | --- | --- | --- |
@@ -92,7 +96,7 @@ with h5py.File("runs/scene_001_minimal/target/processed/snapshot.h5", "r") as h5
 
 ### Background subtraction
 
-`subtract` writes `<scene>/scatter/processed/scatter_snapshot.h5`. It checks tensor shapes, time and frequency axes, FDA frequencies, canonical coordinates, and available domain/grid metadata. Source-spectrum differences are recorded as warnings. See [subtraction.py](../src/fda_mimo_gprmax/subtraction.py).
+`subtract` writes `<scene>/scatter/processed/scatter_snapshot.h5`. It checks tensor shapes, time and frequency axes, FDA frequencies, canonical coordinates, available domain/grid metadata and per-transmitter coordinates when both snapshots report actual positions. It subtracts one transmitter at a time. Source-spectrum differences are recorded as warnings. See [subtraction.py](../src/fda_mimo_gprmax/subtraction.py).
 
 The `/scatter` group contains `time_traces`, `frequency_tensor_raw`, `valid_band_mask_pair`, and, when both inputs contain deembedded tensors, the legacy-named `frequency_tensor_cal`. The pair mask is the intersection of the input masks. `/target/ref_path`, `/background/ref_path`, and `/metadata/subtraction_summary` record provenance and warnings.
 
@@ -119,8 +123,8 @@ traces = parse_tx_outputs(
     scenario.receiver.component,
     expected_nrx=scenario.nr,
 )
-snapshot = make_snapshot(traces, scenario)
-write_processed_snapshot(snapshot, plan.processed_dir)
+snapshot = make_snapshot(traces, scenario, run_results=results)
+write_processed_snapshot(snapshot, plan.processed_dir, export_npz=scenario.processing.export_npz)
 ```
 
 Additional entry points are `subtraction.subtract_scene_run`, `inspection.inspect_run`, and the permittivity and Debye-fit functions in [media.py](../src/fda_mimo_gprmax/media.py). [exact_frequency.py](../src/fda_mimo_gprmax/exact_frequency.py) provides `frequency_transform_at` and `transfer_function_at` for evaluating requested frequencies directly; the CLI snapshot path uses FFT bins. Source signatures remain the reference for optional Python arguments.

@@ -8,14 +8,16 @@ import os
 import statistics
 import subprocess
 import sys
-import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from .config import ScenarioConfig, stable_json
-from .rendering import RenderPlan, RenderedInput
+from .parsing import OutputParseError, inspect_output
+from .rendering import RenderedInput, RenderPlan
 
 
 def _format_duration(seconds: float) -> str:
@@ -35,11 +37,13 @@ def _emit_progress(message: str) -> None:
 
 
 def file_sha256(path: str | Path) -> str:
-    h = hashlib.sha256()
     with Path(path).open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def file_identity(path: Path) -> tuple[int, ...]:
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,8 @@ class CommandPlan:
     stdout_path: Path
     stderr_path: Path
     geometry_only: bool = False
+    component: str | None = None
+    expected_nrx: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -80,6 +86,9 @@ class RunResult:
     output_exists: bool
     output_checksum: str | None
     geometry_only: bool = False
+    timed_out: bool = False
+    cached: bool = False
+    identity: tuple[int, ...] | None = None
 
     @property
     def ok(self) -> bool:
@@ -100,6 +109,8 @@ class RunResult:
             "output_checksum": self.output_checksum,
             "geometry_only": self.geometry_only,
             "ok": self.ok,
+            "timed_out": self.timed_out,
+            "cached": self.cached,
         }
 
 
@@ -128,6 +139,8 @@ def build_command_plan(
         stdout_path=plan.logs_dir / f"gprmax_stdout_tx_{item.tx_index:03d}.txt",
         stderr_path=plan.logs_dir / f"gprmax_stderr_tx_{item.tx_index:03d}.txt",
         geometry_only=geometry_only,
+        component=item.component,
+        expected_nrx=scenario.nr,
     )
 
 
@@ -141,7 +154,8 @@ def output_is_stale(
     prior = manifest.get("render_plan", {}).get("inputs", [])
     for rec in prior:
         if rec.get("tx_index") == item.tx_index:
-            return rec.get("checksum") != item.checksum
+            return (rec.get("checksum") != item.checksum or
+                    rec.get("excitation_checksum") != item.excitation_checksum)
     return True
 
 
@@ -158,51 +172,59 @@ def run_command(command_plan: CommandPlan, timeout: float | None = None) -> RunR
     env = os.environ.copy()
     env.update(command_plan.env)
     command_plan.stdout_path.parent.mkdir(parents=True, exist_ok=True)
+    generated = _gprmax_output_for_input(command_plan.input_path)
+    expected = command_plan.expected_output_path
+    timed_out = False
+    existed = expected.exists()
+    exists = False
     start = time.perf_counter()
     with (
+        TemporaryDirectory(dir=generated.parent) as temp,
         command_plan.stdout_path.open("w", encoding="utf-8") as stdout,
         command_plan.stderr_path.open("w", encoding="utf-8") as stderr,
     ):
-        proc = subprocess.run(
-            command_plan.command,
-            cwd=command_plan.cwd,
-            env=env,
-            stdout=stdout,
-            stderr=stderr,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    elapsed = time.perf_counter() - start
-    # gprMax writes ``.out`` next to the input file; relocate it to the expected path.
-    if command_plan.geometry_only:
-        exists = False
-        checksum = None
-
-    else:
-        gprmax_output = _gprmax_output_for_input(command_plan.input_path)
-
-        if gprmax_output.exists():
-            command_plan.expected_output_path.parent.mkdir(
-                parents=True,
-                exist_ok=True,
+        prior = Path(temp) / generated.name
+        if generated.exists() and not command_plan.geometry_only:
+            generated.replace(prior)
+        try:
+            proc = subprocess.run(
+                command_plan.command, cwd=command_plan.cwd, env=env,
+                stdout=stdout, stderr=stderr, text=True, timeout=timeout, check=False,
             )
-
-            gprmax_output.replace(command_plan.expected_output_path)
-
-        exists = command_plan.expected_output_path.exists()
-
-        checksum = file_sha256(command_plan.expected_output_path) if exists else None
+            code = proc.returncode
+            if not command_plan.geometry_only and code == 0:
+                if generated.is_file():
+                    inspect_output(generated, command_plan.component, command_plan.expected_nrx)
+                    expected.parent.mkdir(parents=True, exist_ok=True)
+                    generated.replace(expected)
+                    exists = True
+                elif not existed:
+                    exists = expected.is_file()
+        except subprocess.TimeoutExpired as exc:
+            print(exc, file=stderr)
+            timed_out = True
+            code = 124
+        except (OSError, ValueError, OutputParseError) as exc:
+            print(exc, file=stderr)
+            code = 1
+        finally:
+            if prior.exists():
+                prior.replace(generated)
+    elapsed = time.perf_counter() - start
+    identity = file_identity(expected) if exists else None
+    checksum = file_sha256(expected) if exists else None
     return RunResult(
         tx_index=command_plan.tx_index,
         command=command_plan.command,
-        returncode=proc.returncode,
+        returncode=code,
+        timed_out=timed_out,
         elapsed_seconds=elapsed,
         stdout_path=command_plan.stdout_path,
         stderr_path=command_plan.stderr_path,
         output_path=command_plan.expected_output_path,
         output_exists=exists,
         output_checksum=checksum,
+        identity=identity,
         geometry_only=command_plan.geometry_only,
     )
 
@@ -214,22 +236,66 @@ def write_manifest(
     results: list[RunResult] | None = None,
     stage: str = "planned",
 ) -> Path:
-    payload = {
-        "stage": stage,
+    payload = _manifest_basis(plan, scenario, command_plans)
+    return _record(plan, payload, results or [], stage)
+
+
+def _manifest_basis(plan, scenario, command_plans):
+    rendered = plan.to_manifest(compact=True)
+    return {
         "scenario": scenario.metadata(),
         "media": scenario.media.metadata(),
-        "render_plan": plan.to_manifest(),
+        "render_plan": rendered,
         "commands": [cmd.to_dict() for cmd in command_plans],
-        "results": [] if results is None else [res.to_dict() for res in results],
         "checksums": {
             "manifest_basis": hashlib.sha256(
-                stable_json(plan.to_manifest()).encode("utf-8")
+                stable_json(rendered).encode("utf-8")
             ).hexdigest(),
         },
     }
+
+
+def _record(plan, basis, results, stage):
+    payload = {**basis, "stage": stage, "results": [res.to_dict() for res in results]}
     path = plan.logs_dir / "run_manifest.json"
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
     return path
+
+
+def _resume_results(plan: RenderPlan, commands: list[CommandPlan]) -> list[RunResult]:
+    try:
+        prior = json.loads((plan.logs_dir / "run_manifest.json").read_text())
+        inputs = {r["tx_index"]: r for r in prior["render_plan"]["inputs"]}
+        old_commands = {r["tx_index"]: r for r in prior["commands"]}
+        results = {r["tx_index"]: r for r in prior["results"]}
+    except (OSError, ValueError, TypeError, KeyError):
+        return []
+
+    cached = []
+    for item, cmd in zip(plan.inputs, commands, strict=True):
+        idx = item.tx_index
+        record = results.get(idx, {})
+        previous = inputs.get(idx, {})
+        if (not record.get("ok") or record.get("geometry_only")
+                or old_commands.get(idx) != cmd.to_dict()
+                or previous.get("checksum") != item.checksum
+                or previous.get("excitation_checksum") != item.excitation_checksum):
+            continue
+        try:
+            identity = file_identity(item.output_path)
+            digest = file_sha256(item.output_path)
+            if digest != record.get("output_checksum"):
+                continue
+            inspect_output(item.output_path, item.component, cmd.expected_nrx)
+        except (OSError, ValueError, OutputParseError):
+            continue
+        cached.append(RunResult(
+            idx, cmd.command, 0, 0.0, cmd.stdout_path, cmd.stderr_path,
+            item.output_path, True, digest, cached=True, identity=identity,
+        ))
+    return cached
 
 
 def run_plan(
@@ -239,117 +305,72 @@ def run_plan(
     timeout: float | None = None,
     progress: bool = True,
     heartbeat_seconds: float = 30.0,
+    resume: bool = False,
 ) -> list[RunResult]:
     commands = [
         build_command_plan(scenario, plan, item, geometry_only=geometry_only)
         for item in plan.inputs
     ]
-    write_manifest(plan, scenario, commands, stage="planned")
-    results: list[RunResult] = []
-    durations: list[float] = []
+    results = _resume_results(plan, commands) if resume and not geometry_only else []
+    reused = {r.tx_index for r in results}
+    basis = _manifest_basis(plan, scenario, commands)
+    _record(plan, basis, results, "planned")
     total = len(commands)
-    run_start = time.perf_counter()
+    start = time.perf_counter()
+    prefix = f"{plan.scenario_name}/{plan.variant}"
+    workers = 1 if geometry_only else scenario.execution.tx_workers
+    heartbeat = heartbeat_seconds if progress and heartbeat_seconds > 0 else None
+    pending = (c for c in commands if c.tx_index not in reused)
+    active = {}
+    stopped = False
+
+    def report(cmd: CommandPlan, status: str) -> None:
+        if not progress:
+            return
+        eta = "unknown"
+        durations = [r.elapsed_seconds for r in results if not r.cached]
+        if durations:
+            median = statistics.median(durations)
+            eta = _format_duration(median * (total - len(results)) / workers)
+        _emit_progress(
+            f"{prefix}: Tx {cmd.tx_index + 1}/{total} (tx_{cmd.tx_index:03d}) {status} | "
+            f"elapsed {_format_duration(time.perf_counter() - start)} | sim ETA {eta}"
+        )
 
     if progress:
         mode = "geometry-only" if geometry_only else "FDTD"
-        _emit_progress(
-            f"{plan.scenario_name}/{plan.variant}: {mode} start | {total} Tx"
-        )
+        _emit_progress(f"{prefix}: {mode} start | {total} Tx | {len(reused)} cached")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            while not stopped and len(active) < workers:
+                cmd = next(pending, None)
+                if cmd is None:
+                    break
+                report(cmd, "START")
+                active[pool.submit(run_command, cmd, timeout)] = cmd
+            if not active:
+                break
+            done, _ = wait(active, timeout=heartbeat, return_when=FIRST_COMPLETED)
+            if not done:
+                for current in active.values():
+                    report(current, "RUNNING")
+                continue
+            for future in done:
+                cmd = active.pop(future)
+                result = future.result()
+                results.append(result)
+                report(cmd, "DONE" if result.ok else f"FAILED(rc={result.returncode})")
+                if not result.ok and scenario.execution.failure_policy == "stop":
+                    stopped = True
+            results.sort(key=lambda r: r.tx_index)
+            if active or (not stopped and len(results) < total):
+                _record(plan, basis, results, "running")
 
-    for ordinal, cmd in enumerate(commands, start=1):
-        tx_start = time.perf_counter()
-
-        if progress:
-            eta = (
-                statistics.median(durations) * (total - len(results))
-                if durations
-                else None
-            )
-            eta_text = "unknown" if eta is None else _format_duration(eta)
-            _emit_progress(
-                f"{plan.scenario_name}/{plan.variant}: "
-                f"Tx {ordinal}/{total} (tx_{cmd.tx_index:03d}) START | "
-                f"elapsed {_format_duration(tx_start - run_start)} | "
-                f"sim ETA {eta_text}"
-            )
-
-        heartbeat_stop = threading.Event()
-        heartbeat_thread: threading.Thread | None = None
-
-        if progress and heartbeat_seconds > 0:
-            def heartbeat(
-                *,
-                _ordinal: int = ordinal,
-                _cmd: CommandPlan = cmd,
-                _tx_start: float = tx_start,
-            ) -> None:
-                while not heartbeat_stop.wait(heartbeat_seconds):
-                    tx_elapsed = time.perf_counter() - _tx_start
-                    if durations:
-                        median_tx = statistics.median(durations)
-                        remaining = max(
-                            0.0,
-                            median_tx * (total - len(results)) - tx_elapsed,
-                        )
-                        eta_text = _format_duration(remaining)
-                    else:
-                        eta_text = "unknown"
-                    _emit_progress(
-                        f"{plan.scenario_name}/{plan.variant}: "
-                        f"Tx {_ordinal}/{total} (tx_{_cmd.tx_index:03d}) RUNNING | "
-                        f"tx elapsed {_format_duration(tx_elapsed)} | "
-                        f"sim ETA {eta_text}"
-                    )
-
-            heartbeat_thread = threading.Thread(target=heartbeat, daemon=True)
-            heartbeat_thread.start()
-
-        try:
-            result = run_command(cmd, timeout=timeout)
-        finally:
-            heartbeat_stop.set()
-            if heartbeat_thread is not None:
-                heartbeat_thread.join()
-
-        results.append(result)
-        durations.append(result.elapsed_seconds)
-        write_manifest(plan, scenario, commands, results, stage="running")
-
-        if progress:
-            completed = len(results)
-            remaining = total - completed
-            eta = statistics.median(durations) * remaining
-            status = "DONE" if result.ok else f"FAILED(rc={result.returncode})"
-            _emit_progress(
-                f"{plan.scenario_name}/{plan.variant}: "
-                f"Tx {ordinal}/{total} (tx_{cmd.tx_index:03d}) {status} | "
-                f"{100.0 * completed / total:.1f}% | "
-                f"tx {_format_duration(result.elapsed_seconds)} | "
-                f"elapsed {_format_duration(time.perf_counter() - run_start)} | "
-                f"sim ETA {_format_duration(eta)}"
-            )
-
-        if not result.ok and scenario.execution.failure_policy == "stop":
-            break
-
-    write_manifest(
-        plan,
-        scenario,
-        commands,
-        results,
-        stage=(
-            "complete"
-            if all(r.ok for r in results) and len(results) == len(commands)
-            else "failed"
-        ),
-    )
-
+    count = sum(r.ok for r in results)
+    _record(plan, basis, results, "complete" if count == total else "failed")
     if progress:
-        ok_count = sum(r.ok for r in results)
         _emit_progress(
-            f"{plan.scenario_name}/{plan.variant}: simulation phase finished | "
-            f"{ok_count}/{total} Tx OK | "
-            f"elapsed {_format_duration(time.perf_counter() - run_start)}"
+            f"{prefix}: simulation phase finished | {count}/{total} Tx OK | "
+            f"elapsed {_format_duration(time.perf_counter() - start)}"
         )
-
     return results

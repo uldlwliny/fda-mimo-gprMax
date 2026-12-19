@@ -218,3 +218,18 @@ def test_scientific_tensor_is_independent_of_diagnostic_window(
         atol=0,
         equal_nan=True,
     )
+
+
+def test_single_tx_and_empty_band(scenario_yaml, synthetic_out_factory):
+    from dataclasses import replace
+    from fda_mimo_gprmax.config import ScenarioConfig
+
+    data = load_scenario(scenario_yaml).raw_data
+    data["array"]["tx_positions"] = data["array"]["tx_positions"][:1]
+    sc = ScenarioConfig.from_mapping(data)
+    traces = parse_tx_outputs([synthetic_out_factory("one.out", nrx=1)], "Ez")
+    metrics = make_snapshot(traces, sc).metadata["processing_metrics"]
+    assert metrics["fda_spacing_min_hz"] is None
+    assert not metrics["can_resolve_fda_step_by_fft"]
+    with pytest.raises(ProcessingError, match="no FFT bins"):
+        make_snapshot(traces, replace(sc, processing=replace(sc.processing, frequency_range=(1e12, 2e12))))

@@ -124,3 +124,23 @@ def test_cli_protocol_real_labels_real_run_and_limits_v5_v8(scenario_yaml, synth
     payload = json.loads(captured.out)
     assert payload["type"] == "real-run"
     assert payload["checks"]["V5"].startswith("NOT_EVALUATED")
+
+
+def test_render_requires_variant_for_shared_directory(scenario_yaml, tmp_path):
+    run = tmp_path / "variant"
+    assert main(["render", str(scenario_yaml), "--run-dir", str(run)]) == 1
+    assert not run.exists()
+
+
+def test_process_rejects_changed_raw(scenario_yaml, synthetic_out_factory, tmp_path, monkeypatch):
+    source = synthetic_out_factory("source.out")
+    def solve(command, **kwargs):
+        Path(command[3]).with_suffix(".out").write_bytes(source.read_bytes())
+        return subprocess.CompletedProcess(command, 0)
+    monkeypatch.setattr(subprocess, "run", solve)
+    run = tmp_path / "run"
+    assert main(["run", str(scenario_yaml), "--run-dir", str(run)]) == 0
+    with h5py.File(run / "raw/tx_001.out", "a") as h5:
+        h5["rxs/rx1/Ez"][0] = 123.0
+    assert main(["process", str(scenario_yaml), "--raw-dir", str(run / "raw")]) == 1
+    assert not (run / "processed/snapshot.h5").exists()

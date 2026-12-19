@@ -24,6 +24,7 @@ class RenderedInput:
     component: str
     excitation_path: Path | None = None
     checksum: str = ""
+    excitation_checksum: str | None = None
 
     def to_manifest(self) -> dict[str, Any]:
         return {
@@ -40,6 +41,7 @@ class RenderedInput:
                 None if self.excitation_path is None else str(self.excitation_path)
             ),
             "checksum": self.checksum,
+            "excitation_checksum": self.excitation_checksum,
         }
 
 
@@ -57,8 +59,15 @@ class RenderPlan:
     config_checksum: str
     geometry_only_command_hint: list[str]
 
-    def to_manifest(self) -> dict[str, Any]:
+    def to_manifest(self, *, compact: bool = False) -> dict[str, Any]:
+        inputs = [item.to_manifest() for item in self.inputs]
+        shared = {}
+        if compact and inputs:
+            shared = {"receiver_positions": inputs[0]["receiver_positions"]}
+            for item in inputs:
+                del item["receiver_positions"]
         return {
+            **shared,
             "scenario_name": self.scenario_name,
             "variant": self.variant,
             "run_dir": str(self.run_dir),
@@ -69,7 +78,7 @@ class RenderPlan:
             "figures_dir": str(self.figures_dir),
             "config_checksum": self.config_checksum,
             "geometry_only_command_hint": self.geometry_only_command_hint,
-            "inputs": [item.to_manifest() for item in self.inputs],
+            "inputs": inputs,
         }
 
 
@@ -200,6 +209,7 @@ def render_scenario_inputs(
     run_dir: str | Path | None = None,
     *,
     geometry_only: bool = False,
+    record_manifest: bool = True,
 ) -> RenderPlan:
     variant = scenario.variant(variant_name or scenario.variants[0].name)
     base = (
@@ -216,6 +226,7 @@ def render_scenario_inputs(
     for d in [config_dir, raw_dir, logs_dir, processed_dir, figures_dir]:
         d.mkdir(parents=True, exist_ok=True)
 
+    receivers = scenario.array.rx_positions.tolist()
     rendered: list[RenderedInput] = []
     for tx_index in range(scenario.nt):
         text, excitation_path, waveform_id = render_input_text(
@@ -239,10 +250,11 @@ def render_scenario_inputs(
                 waveform_id=waveform_id,
                 center_frequency=scenario.fda.frequencies[tx_index],
                 source_position=(float(x), float(y), float(z)),
-                receiver_positions=scenario.array.rx_positions.tolist(),
+                receiver_positions=receivers,
                 component=scenario.receiver.component,
                 excitation_path=excitation_path,
                 checksum=digest,
+                excitation_checksum=checksum_text(excitation_path.read_text()) if excitation_path else None,
             )
         )
 
@@ -267,7 +279,8 @@ def render_scenario_inputs(
             else []
         ),
     )
-    write_render_manifest(plan, scenario)
+    if record_manifest:
+        write_render_manifest(plan, scenario)
     return plan
 
 
@@ -277,11 +290,11 @@ def write_render_manifest(plan: RenderPlan, scenario: ScenarioConfig) -> Path:
         "stage": "rendered",
         "scenario": scenario.metadata(),
         "media": scenario.media.metadata(),
-        "render_plan": plan.to_manifest(),
+        "render_plan": plan.to_manifest(compact=True),
     }
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return path
 
 
 def manifest_checksum(plan: RenderPlan) -> str:
-    return checksum_text(stable_json(plan.to_manifest()))
+    return checksum_text(stable_json(plan.to_manifest(compact=True)))

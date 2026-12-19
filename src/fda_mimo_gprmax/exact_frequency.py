@@ -13,7 +13,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from .config import ScenarioConfig
-from .source_waveform import SourceWaveformError, sample_waveform
+from .processing import ProcessingError, _window, normalize_by_source, valid_band_mask
+from .source_waveform import SourceWaveformError, sample_sources
 
 
 class ExactFrequencyError(ValueError):
@@ -27,17 +28,6 @@ class ExactFrequencyResponse:
     source_spectra: np.ndarray
     valid_band_mask: np.ndarray
     frequency_tensor_deembedded: np.ndarray
-
-
-def _window(name: str, length: int) -> np.ndarray:
-    name = str(name).lower()
-    if name in {"none", "rect", "rectangular"}:
-        return np.ones(length, dtype=np.float64)
-    if name == "hann":
-        return np.hanning(length)
-    if name == "hamming":
-        return np.hamming(length)
-    raise ExactFrequencyError(f"unsupported DTFT window: {name}")
 
 
 def _validate_time_and_frequencies(
@@ -79,7 +69,10 @@ def frequency_transform_at(
         raise ExactFrequencyError("time_traces final dimension must match time")
     if not np.all(np.isfinite(traces)):
         raise ExactFrequencyError("time_traces must contain finite values")
-    win = _window(window, time.size)
+    try:
+        win = _window(str(window), time.size)
+    except ProcessingError as exc:
+        raise ExactFrequencyError(f"unsupported DTFT window: {window}") from exc
     kernel = np.exp(-2j * np.pi * frequencies[:, None] * time[None, :])
     weighted = traces * win
     out = np.tensordot(weighted, kernel, axes=([-1], [1])) * dt
@@ -94,27 +87,12 @@ def source_spectra_at(
 ) -> np.ndarray:
     """Evaluate each configured Tx source waveform at arbitrary frequencies."""
 
-    time, frequencies, _ = _validate_time_and_frequencies(time, frequencies)
-    spectra: list[np.ndarray] = []
-    for center_frequency in scenario.fda.frequencies:
-        try:
-            waveform = np.asarray(
-                sample_waveform(
-                    scenario.waveform,
-                    float(center_frequency),
-                    time,
-                    float(time[1] - time[0]),
-                ),
-                dtype=np.float64,
-            )
-        except SourceWaveformError as exc:
-            raise ExactFrequencyError(str(exc)) from exc
-        waveform = np.array(waveform, copy=True)
-        waveform[time > scenario.time.window] = 0.0
-        spectra.append(
-            frequency_transform_at(waveform, time, frequencies, window=window)
-        )
-    return np.stack(spectra, axis=0).astype(np.complex64)
+    time, frequencies, dt = _validate_time_and_frequencies(time, frequencies)
+    try:
+        waveforms, indices = sample_sources(scenario, time, dt)
+    except SourceWaveformError as exc:
+        raise ExactFrequencyError(str(exc)) from exc
+    return frequency_transform_at(waveforms, time, frequencies, window)[indices]
 
 
 def valid_band_mask_at(source_spectra: np.ndarray, threshold: float) -> np.ndarray:
@@ -124,10 +102,7 @@ def valid_band_mask_at(source_spectra: np.ndarray, threshold: float) -> np.ndarr
         raise ExactFrequencyError("threshold must be finite and non-negative")
     if spectra.ndim != 2:
         raise ExactFrequencyError("source_spectra must have shape [Nt, Kf]")
-    magnitudes = np.abs(spectra)
-    maxima = magnitudes.max(axis=1, keepdims=True)
-    maxima[maxima == 0] = np.inf
-    return magnitudes > threshold * maxima
+    return valid_band_mask(spectra, threshold)
 
 
 def deembed_at(
@@ -144,15 +119,7 @@ def deembed_at(
         raise ExactFrequencyError("source_spectra shape must be [Nt, Kf]")
     if mask.shape != spectra.shape:
         raise ExactFrequencyError("valid_mask shape must match source_spectra")
-    valid = mask & np.isfinite(spectra) & (np.abs(spectra) > 0)
-    out = np.full_like(tensor, np.nan + 1j * np.nan, dtype=np.complex64)
-    np.divide(
-        tensor,
-        spectra[:, None, :],
-        out=out,
-        where=valid[:, None, :],
-    )
-    return out
+    return normalize_by_source(tensor, spectra, mask)
 
 
 def transfer_function_at(

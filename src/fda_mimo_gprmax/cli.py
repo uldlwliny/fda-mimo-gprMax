@@ -10,13 +10,13 @@ from pathlib import Path
 from . import __version__
 from .config import ScenarioConfig, ValidationError, load_scenario
 from .diagnostics import write_diagnostics
+from .inspection import inspect_run
 from .parsing import OutputParseError, parse_tx_outputs
 from .processing import ProcessingError, make_snapshot
 from .rendering import render_scenario_inputs
-from .running import build_command_plan, run_plan, write_manifest
+from .running import RunResult, build_command_plan, run_plan, write_manifest
 from .serialization import write_processed_snapshot
 from .subtraction import SubtractionError, subtract_scene_run
-from .inspection import inspect_run
 from .validation import (
     ValidationSuiteError,
     gprmax_smoke_validation_case,
@@ -44,9 +44,20 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _dry_run(scenario, plan, geometry_only):
+    commands = [
+        build_command_plan(scenario, plan, item, geometry_only=geometry_only)
+        for item in plan.inputs
+    ]
+    write_manifest(plan, scenario, commands, stage="dry-run")
+    return commands
+
+
 def cmd_render(args: argparse.Namespace) -> int:
     scenario = load_scenario(args.scenario)
     variants = [args.variant] if args.variant else [v.name for v in scenario.variants]
+    if args.run_dir and len(variants) > 1:
+        raise ValidationError("render --run-dir requires --variant for multiple variants")
     plans = []
     for variant in variants:
         plan = render_scenario_inputs(
@@ -54,46 +65,44 @@ def cmd_render(args: argparse.Namespace) -> int:
             variant_name=variant,
             run_dir=args.run_dir,
             geometry_only=args.geometry_only,
+            record_manifest=False,
         )
-        commands = [
-            build_command_plan(scenario, plan, item, geometry_only=args.geometry_only)
-            for item in plan.inputs
-        ]
-        write_manifest(plan, scenario, commands, stage="dry-run")
+        _dry_run(scenario, plan, args.geometry_only)
         plans.append(plan.to_manifest())
     _print_json({"ok": True, "plans": plans})
     return 0
 
 
-def cmd_run(args: argparse.Namespace) -> int:
+def cmd_run(args: argparse.Namespace, *, workflow: bool = False) -> int:
     scenario = load_scenario(args.scenario)
+    variant = args.variant or scenario.variants[0].name
+    run_dir = Path(args.run_dir) / variant if workflow and args.run_dir else args.run_dir
     plan = render_scenario_inputs(
-        scenario,
-        variant_name=args.variant,
-        run_dir=args.run_dir,
-        geometry_only=args.geometry_only,
+        scenario, variant, run_dir, geometry_only=args.geometry_only, record_manifest=False
     )
     if args.dry_run:
-        commands = [
-            build_command_plan(scenario, plan, item, geometry_only=args.geometry_only)
-            for item in plan.inputs
-        ]
-        write_manifest(plan, scenario, commands, stage="dry-run")
-        _print_json(
-            {
-                "ok": True,
-                "dry_run": True,
-                "commands": [cmd.to_dict() for cmd in commands],
-            }
-        )
+        commands = _dry_run(scenario, plan, args.geometry_only)
+        payload = {"ok": True, "dry_run": True, "commands": [cmd.to_dict() for cmd in commands]}
+        if workflow:
+            payload["render_plan"] = plan.to_manifest()
+        _print_json(payload)
         return 0
+
     results = run_plan(
-        scenario, plan, geometry_only=args.geometry_only, timeout=args.timeout
+        scenario, plan, geometry_only=args.geometry_only, timeout=args.timeout, resume=args.resume
     )
-    _print_json(
-        {"ok": all(r.ok for r in results), "results": [r.to_dict() for r in results]}
-    )
-    return 0 if all(r.ok for r in results) else 2
+    ok = len(results) == scenario.nt and all(r.ok for r in results)
+    if workflow and ok and not args.geometry_only:
+        payload = _process_run(scenario, plan.raw_dir, plan.processed_dir, run_results=tuple(results))
+        payload["run_dir"] = str(plan.run_dir)
+    else:
+        payload = {"ok": ok, "results": [r.to_dict() for r in results]}
+        if workflow and ok:
+            payload.update(stage="geometry", geometry_only=True, run_dir=str(plan.run_dir))
+        elif workflow:
+            payload["stage"] = "run"
+    _print_json(payload)
+    return 0 if ok else 2
 
 
 def _process_run(
@@ -103,6 +112,7 @@ def _process_run(
     *,
     normalize: bool = True,
     diagnostics: bool = True,
+    run_results: tuple[RunResult, ...] = (),
 ) -> dict:
     """Shared processing path for the process and workflow commands."""
     traces = parse_tx_outputs(
@@ -110,7 +120,7 @@ def _process_run(
         scenario.receiver.component,
         expected_nrx=scenario.nr,
     )
-    snapshot = make_snapshot(traces, scenario, normalize=normalize)
+    snapshot = make_snapshot(traces, scenario, normalize=normalize, run_results=run_results)
     written = write_processed_snapshot(
         snapshot, out_dir, export_npz=scenario.processing.export_npz
     )
@@ -249,57 +259,7 @@ def cmd_evidence(args: argparse.Namespace) -> int:
 
 
 def cmd_workflow(args: argparse.Namespace) -> int:
-    scenario = load_scenario(args.scenario)
-    variant = args.variant or scenario.variants[0].name
-    workflow_run_dir = Path(args.run_dir) / variant if args.run_dir else None
-    plan = render_scenario_inputs(
-        scenario,
-        variant_name=variant,
-        run_dir=workflow_run_dir,
-        geometry_only=args.geometry_only,
-    )
-    if args.dry_run:
-        commands = [
-            build_command_plan(scenario, plan, item, geometry_only=args.geometry_only)
-            for item in plan.inputs
-        ]
-        write_manifest(plan, scenario, commands, stage="dry-run")
-        _print_json(
-            {
-                "ok": True,
-                "dry_run": True,
-                "render_plan": plan.to_manifest(),
-                "commands": [cmd.to_dict() for cmd in commands],
-            }
-        )
-        return 0
-    results = run_plan(
-        scenario, plan, geometry_only=args.geometry_only, timeout=args.timeout
-    )
-    if not all(r.ok for r in results):
-        _print_json(
-            {"ok": False, "stage": "run", "results": [r.to_dict() for r in results]}
-        )
-        return 2
-    if args.geometry_only:
-        _print_json(
-            {
-                "ok": True,
-                "geometry_only": True,
-                "stage": "geometry",
-                "results": [r.to_dict() for r in results],
-                "run_dir": str(plan.run_dir),
-            }
-        )
-
-        return 0
-    _print_json(
-        {
-            **_process_run(scenario, plan.raw_dir, plan.processed_dir),
-            "run_dir": str(plan.run_dir),
-        }
-    )
-    return 0
+    return cmd_run(args, workflow=True)
 
 
 def cmd_subtract(args: argparse.Namespace) -> int:
@@ -386,6 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--variant")
     p.add_argument("--run-dir")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--resume", action="store_true", help="reuse verified Tx outputs")
     p.add_argument("--geometry-only", action="store_true")
     p.add_argument("--timeout", type=float)
     p.set_defaults(func=cmd_run)
@@ -462,6 +423,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--run-dir", help="scene run root; workflow writes <run-dir>/<variant>/"
     )
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--resume", action="store_true", help="reuse verified Tx outputs")
     p.add_argument("--geometry-only", action="store_true")
     p.add_argument("--timeout", type=float)
     p.set_defaults(func=cmd_workflow)

@@ -61,3 +61,14 @@ def test_pair_mask_and_nan_preservation(tmp_path, scenario_yaml, synthetic_out_f
     with h5py.File(result.output_path, "r") as h5:
         assert not bool(h5["/scatter/valid_band_mask_pair"][0, 0])
         assert np.isnan(h5["/scatter/frequency_tensor_cal"][0, 0, 0].real)
+
+
+def test_per_tx_receiver_mismatch_rejected(tmp_path, scenario_yaml, synthetic_out_factory):
+    target, background = _write_pair(tmp_path, scenario_yaml, synthetic_out_factory)
+    for path in (target, background):
+        with h5py.File(path, "a") as h5:
+            h5["metadata/actual_positions_available"][()] = True
+    with h5py.File(background, "a") as h5:
+        h5["axis/rx_positions_actual"][1, 0, 0] += 0.01
+    with pytest.raises(SubtractionError, match="actual Rx"):
+        subtract_snapshots(target, background, tmp_path / "bad.h5")

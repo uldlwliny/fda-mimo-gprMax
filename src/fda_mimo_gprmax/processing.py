@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,9 +12,10 @@ import numpy as np
 from .config import ScenarioConfig
 from .log_analysis import collect_run_log_summaries, summarize_numerical_dispersion
 from .parsing import TxTrace
+from .running import RunResult, file_identity, file_sha256
 from .source_waveform import (
     SourceWaveformError,
-    sample_waveform,
+    sample_sources,
 )
 
 
@@ -52,17 +52,6 @@ class Snapshot:
         """Canonical semantic name for frequency_tensor_cal."""
 
         return self.frequency_tensor_cal
-
-
-def _file_sha256(path: str | Path) -> str | None:
-    path = Path(path)
-    if not path.exists() or not path.is_file():
-        return None
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def assemble_time_tensor(
@@ -112,15 +101,27 @@ def frequency_transform(
     if time_traces.ndim != 3:
         raise ProcessingError("time_traces must have shape [Nt, Nr, Lt]")
     lt = time_traces.shape[-1]
-    win = _window(window, lt)
-    spectra = np.fft.rfft(time_traces * win[None, None, :], axis=-1) * dt
     freqs = np.fft.rfftfreq(lt, d=dt)
-    if frequency_range is not None:
-        lo, hi = frequency_range
-        mask = (freqs >= lo) & (freqs <= hi)
-        freqs = freqs[mask]
-        spectra = spectra[..., mask]
-    return spectra.astype(np.complex64), freqs.astype(np.float64)
+    band = _band_slice(freqs, frequency_range)
+    if window.lower() in {"none", "rect", "rectangular"}:
+        samples = np.asarray(time_traces, dtype=np.result_type(time_traces, np.float64))
+    else:
+        samples = time_traces * _window(window, lt)
+    spectra = np.fft.rfft(samples, axis=-1)[..., band]
+    spectra *= dt
+    return spectra.astype(np.complex64), freqs[band]
+
+
+def _band_slice(freqs: np.ndarray, limits: tuple[float, float] | None) -> slice:
+    if limits is None:
+        return slice(None)
+    start = freqs.searchsorted(limits[0])
+    end = freqs.searchsorted(limits[1], side="right")
+    if start >= end:
+        raise ProcessingError(
+            f"no FFT bins in {limits} Hz (available {freqs[0]} to {freqs[-1]} Hz)"
+        )
+    return slice(start, end)
 
 
 def compute_source_spectra(
@@ -132,71 +133,23 @@ def compute_source_spectra(
 ) -> np.ndarray:
     """Compute exact source spectra on the scientific FFT axis."""
 
-    time = np.asarray(
-        time,
-        dtype=np.float64,
-    )
-
-    frequencies = np.asarray(
-        frequencies,
-        dtype=np.float64,
-    )
-
-    full_freqs = np.fft.rfftfreq(
-        len(time),
-        d=float(dt),
-    )
-
-    if frequency_range is not None:
-        lo, hi = frequency_range
-
-        freq_mask = (full_freqs >= lo) & (full_freqs <= hi)
-
-        expected_freqs = full_freqs[freq_mask]
-
-    else:
-        freq_mask = None
-        expected_freqs = full_freqs
-
-    if expected_freqs.shape != frequencies.shape or not np.array_equal(
-        expected_freqs,
-        frequencies,
-    ):
+    time = np.asarray(time, dtype=np.float64)
+    frequencies = np.asarray(frequencies, dtype=np.float64)
+    full_freqs = np.fft.rfftfreq(len(time), d=float(dt))
+    band = _band_slice(full_freqs, frequency_range)
+    if not np.array_equal(full_freqs[band], frequencies):
         raise ProcessingError(
             "source and receiver FFT axes do not match; "
             "complex source spectra will not be interpolated"
         )
 
-    spectra: list[np.ndarray] = []
-
-    for center_frequency in scenario.fda.frequencies:
-        try:
-            waveform = sample_waveform(
-                scenario.waveform,
-                center_frequency,
-                time,
-                float(dt),
-            )
-            waveform = np.asarray(waveform, dtype=np.float64)
-            waveform[time > scenario.time.window] = 0.0
-
-        except SourceWaveformError as exc:
-            raise ProcessingError(str(exc)) from exc
-
-        spec = np.fft.rfft(
-            waveform,
-            axis=-1,
-        ) * float(dt)
-
-        if freq_mask is not None:
-            spec = spec[freq_mask]
-
-        spectra.append(spec.astype(np.complex64))
-
-    return np.stack(
-        spectra,
-        axis=0,
-    )
+    try:
+        samples, indices = sample_sources(scenario, time, dt)
+    except SourceWaveformError as exc:
+        raise ProcessingError(str(exc)) from exc
+    spectra = np.fft.rfft(samples, axis=-1)[:, band]
+    spectra *= dt
+    return spectra.astype(np.complex64)[indices]
 
 
 def valid_band_mask(source_spectra: np.ndarray, threshold: float) -> np.ndarray:
@@ -218,30 +171,15 @@ def normalize_by_source(
     intentionally not added to the complex source spectrum.
     """
 
-    source_spectra = np.asarray(
-        source_spectra,
-        dtype=np.complex64,
-    )
-
+    source_spectra = np.asarray(source_spectra, dtype=np.complex64)
     valid = (
         np.asarray(mask, dtype=bool)
         & np.isfinite(source_spectra)
         & (np.abs(source_spectra) > 0)
     )
 
-    out = np.full_like(
-        frequency_tensor,
-        np.nan + 1j * np.nan,
-        dtype=np.complex64,
-    )
-
-    np.divide(
-        frequency_tensor,
-        source_spectra[:, None, :],
-        out=out,
-        where=valid[:, None, :],
-    )
-
+    out = np.full_like(frequency_tensor, complex(np.nan, np.nan), dtype=np.complex64)
+    np.divide(frequency_tensor, source_spectra[:, None, :], out=out, where=valid[:, None, :])
     return out
 
 
@@ -330,8 +268,8 @@ def _read_manifest_for_outputs(outputs: Sequence[TxTrace]) -> dict[str, Any] | N
     if manifest.exists():
         try:
             return json.loads(manifest.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            return None
+        except json.JSONDecodeError as exc:
+            raise ProcessingError(f"invalid run manifest: {manifest}") from exc
     return None
 
 
@@ -340,6 +278,7 @@ def _run_evidence_metadata(
     scenario: ScenarioConfig,
     frequencies: np.ndarray,
     valid_mask: np.ndarray,
+    run_results: Sequence[RunResult],
 ) -> dict[str, Any]:
     raw_paths = [Path(item.path) for item in outputs]
     raw_dir = raw_paths[0].parent if raw_paths else Path(".")
@@ -347,26 +286,47 @@ def _run_evidence_metadata(
     config_dir = variant_dir / "config"
     logs_dir = variant_dir / "logs"
     manifest = _read_manifest_for_outputs(outputs)
-    input_records = (
-        manifest.get("render_plan", {}).get("inputs", []) if manifest else []
-    )
+    inputs, records = {}, {}
+    if manifest is not None:
+        try:
+            inputs = {r["tx_index"]: r for r in manifest["render_plan"]["inputs"]}
+            records = {r["tx_index"]: r for r in manifest["results"]}
+            if manifest["stage"] != "complete" or len(records) != len(outputs):
+                raise ProcessingError("incomplete run manifest")
+            configured = scenario.normalized_dict()
+            variant = manifest["render_plan"]["variant"]
+            variants = {v["name"]: v["geometry"] for v in manifest["scenario"]["variants"]}
+            if list(scenario.variant(variant).geometry) != variants[variant]:
+                raise ProcessingError(f"{variant} geometry differs from the acquisition")
+            for name in ("domain", "grid", "time", "array", "fda", "waveform", "receiver", "scene", "media"):
+                if configured[name] != manifest["scenario"][name]:
+                    raise ProcessingError(f"{name} differs from the acquisition")
+        except (KeyError, TypeError) as exc:
+            raise ProcessingError("invalid or incomplete run manifest") from exc
 
-    input_checksums = []
-    for i in range(len(outputs)):
+    verified = {r.output_path: r for r in run_results}
+    input_checksums, raw_checksums = [], []
+    for i, path in enumerate(raw_paths):
         candidate = config_dir / f"generated_tx_{i:03d}.in"
-        rec = next((r for r in input_records if int(r.get("tx_index", -1)) == i), {})
-        input_checksums.append(
-            {
-                "tx_index": i,
-                "path": str(candidate),
-                "sha256": _file_sha256(candidate),
-                "render_checksum": rec.get("checksum"),
-            }
-        )
-    raw_checksums = [
-        {"tx_index": i, "path": str(path), "sha256": _file_sha256(path)}
-        for i, path in enumerate(raw_paths)
-    ]
+        recorded = inputs.get(i, {}).get("checksum")
+        actual = file_sha256(candidate) if candidate.is_file() else None
+        if actual and recorded and actual != recorded:
+            raise ProcessingError(f"tx {i} input has changed since rendering")
+        input_checksums.append({
+            "tx_index": i, "path": str(candidate), "sha256": actual, "render_checksum": recorded,
+        })
+        recent = verified.get(path)
+        if recent and recent.ok and recent.identity == file_identity(path):
+            digest = recent.output_checksum
+        else:
+            digest = file_sha256(path) if path.is_file() else None
+        record = records.get(i, {})
+        if manifest is not None and (
+            not record.get("ok") or record.get("geometry_only")
+            or not digest or record.get("output_checksum") != digest
+        ):
+            raise ProcessingError(f"tx {i} output does not match the completed run")
+        raw_checksums.append({"tx_index": i, "path": str(path), "sha256": digest})
 
     logs = collect_run_log_summaries(logs_dir) if logs_dir.exists() else []
     dispersion = summarize_numerical_dispersion(logs)
@@ -387,21 +347,14 @@ def _run_evidence_metadata(
         float(np.median(np.diff(frequencies))) if frequencies.size > 1 else None
     )
     fda_freqs = np.asarray(scenario.fda.frequencies, dtype=np.float64)
-    diffs = np.diff(fda_freqs)
-    fda_delta = float(np.median(np.abs(diffs))) if diffs.size else 0.0
-    ratio = (
-        None
-        if not fft_bin_spacing or fda_delta == 0
-        else float(fft_bin_spacing / fda_delta)
-    )
-    abs_diffs = np.abs(np.diff(fda_freqs))
-    fda_spacing_min = float(np.min(abs_diffs))
-    fda_spacing_median = float(np.median(abs_diffs))
-    fda_spacing_max = float(np.max(abs_diffs))
-
-    can_resolve = bool(
-        fft_bin_spacing is not None
-        and fda_spacing_min > 0
+    steps = np.abs(np.diff(fda_freqs))
+    steps = steps[steps > 0]
+    fda_spacing_min = float(steps.min()) if steps.size else None
+    fda_spacing_median = float(np.median(steps)) if steps.size else None
+    fda_spacing_max = float(steps.max()) if steps.size else None
+    ratio = fft_bin_spacing / fda_spacing_median if fft_bin_spacing and fda_spacing_median else None
+    can_resolve = (
+        fft_bin_spacing is not None and fda_spacing_min is not None
         and fft_bin_spacing <= fda_spacing_min / 2.0
     )
     return {
@@ -421,9 +374,7 @@ def _run_evidence_metadata(
         "fft_resolution_ratio": ratio,
         "can_resolve_fda_step_by_fft": can_resolve,
         "valid_fraction": float(valid_mask.mean()) if valid_mask.size else None,
-        "nan_count_valid_mask": (
-            int(np.isnan(valid_mask.astype(float)).sum()) if valid_mask.size else 0
-        ),
+        "nan_count_valid_mask": 0,  # Boolean masks cannot contain NaNs.
     }
 
 
@@ -431,48 +382,19 @@ def make_snapshot(
     outputs: Sequence[TxTrace],
     scenario: ScenarioConfig,
     normalize: bool = True,
+    *,
+    run_results: Sequence[RunResult] = (),
 ) -> Snapshot:
-    yt, time = assemble_time_tensor(
-        outputs,
-        expected_nt=scenario.nt,
-        expected_nr=scenario.nr,
-    )
-
+    yt, time = assemble_time_tensor(outputs, expected_nt=scenario.nt, expected_nr=scenario.nr)
     dt = float(outputs[0].dt)
-
-    # Scientific frequency-domain tensor:
-    # always rectangular / no taper.
-    yf, freqs = frequency_transform(
-        yt,
-        dt,
-        window="none",
-        frequency_range=(scenario.processing.frequency_range),
-    )
-
-    src = compute_source_spectra(
-        scenario,
-        time,
-        dt,
-        freqs,
-        scenario.processing.frequency_range,
-    )
-
-    mask = valid_band_mask(
-        src,
-        scenario.processing.valid_band_threshold,
-    )
-
-    cal = (
-        normalize_by_source(
-            yf,
-            src,
-            mask,
-        )
-        if normalize
-        else None
-    )
+    band = scenario.processing.frequency_range
+    # Scientific spectra always use the untapered traces.
+    yf, freqs = frequency_transform(yt, dt, window="none", frequency_range=band)
+    src = compute_source_spectra(scenario, time, dt, freqs, band)
+    mask = valid_band_mask(src, scenario.processing.valid_band_threshold)
+    cal = normalize_by_source(yf, src, mask) if normalize else None
     coords = _coordinate_evidence(outputs, scenario)
-    evidence = _run_evidence_metadata(outputs, scenario, freqs, mask)
+    evidence = _run_evidence_metadata(outputs, scenario, freqs, mask, run_results)
     metadata = scenario.metadata()
     metadata.update(
         {
@@ -533,6 +455,13 @@ def make_snapshot(
 
 
 def _axis_compatible(a: Snapshot, b: Snapshot) -> bool:
+    if all(s.metadata.get("coordinates", {}).get("actual_positions_available") for s in (a, b)):
+        for key in ("tx_positions_actual", "rx_positions_actual"):
+            left, right = getattr(a, key), getattr(b, key)
+            if left is None or right is None or left.shape != right.shape or not np.allclose(
+                left, right, rtol=0, atol=1e-9
+            ):
+                return False
     return (
         a.time_traces.shape == b.time_traces.shape
         and np.array_equal(a.time, b.time)

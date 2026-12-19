@@ -11,6 +11,8 @@ import numpy as np
 
 from .processing import Snapshot
 
+COMPRESSION = {"compression": "gzip", "shuffle": True}
+
 
 def _write_json_dataset(group: h5py.Group, name: str, data: Any) -> None:
     group.create_dataset(
@@ -18,8 +20,24 @@ def _write_json_dataset(group: h5py.Group, name: str, data: Any) -> None:
     )
 
 
-def _array_or_default(value: np.ndarray | None, fallback: np.ndarray) -> np.ndarray:
-    return fallback if value is None else value
+def _axes(snapshot: Snapshot) -> dict[str, np.ndarray]:
+    tx, rx = snapshot.tx_positions, snapshot.rx_positions
+    axes = {
+        "tx_positions": tx, "rx_positions": rx,
+        "time": snapshot.time, "frequencies": snapshot.frequencies,
+        "fda_center_frequencies": snapshot.fda_center_frequencies,
+    }
+    for name, default in (
+        ("tx_positions_requested", tx), ("rx_positions_requested", rx),
+        ("tx_positions_actual", tx), ("rx_positions_actual", rx[None, :, :]),
+    ):
+        value = getattr(snapshot, name)
+        axes[name] = default if value is None else value
+    for suffix, shape in (("tx", tx.shape), ("rx", (len(tx), len(rx), 3))):
+        name = f"position_quantization_error_{suffix}"
+        value = getattr(snapshot, name)
+        axes[name] = np.zeros(shape) if value is None else value
+    return axes
 
 
 def write_snapshot_h5(snapshot: Snapshot, path: str | Path) -> Path:
@@ -27,96 +45,23 @@ def write_snapshot_h5(snapshot: Snapshot, path: str | Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(path, "w") as h5:
         g = h5.create_group("snapshot")
-        g.create_dataset(
-            "time_traces",
-            data=snapshot.time_traces.astype(np.float32),
-            compression="gzip",
-        )
-        g.create_dataset(
-            "frequency_tensor_raw",
-            data=snapshot.frequency_tensor_raw.astype(np.complex64),
-            compression="gzip",
-        )
+        for name, dtype in (
+            ("time_traces", np.float32),
+            ("frequency_tensor_raw", np.complex64),
+            ("frequency_tensor_deembedded", np.complex64),
+            ("source_spectra", np.complex64),
+            ("valid_band_mask", bool),
+            ("scatter_tensor", np.complex64),
+        ):
+            value = getattr(snapshot, name)
+            if value is not None:
+                g.create_dataset(name, data=np.asarray(value, dtype=dtype), **COMPRESSION)
         if snapshot.frequency_tensor_deembedded is not None:
-            dset = g.create_dataset(
-                "frequency_tensor_deembedded",
-                data=(snapshot.frequency_tensor_deembedded.astype(np.complex64)),
-                compression="gzip",
-            )
-
-            # Backward-compatible hard link.
-            g["frequency_tensor_cal"] = dset
-        g.create_dataset(
-            "source_spectra",
-            data=snapshot.source_spectra.astype(np.complex64),
-            compression="gzip",
-        )
-        g.create_dataset(
-            "valid_band_mask",
-            data=snapshot.valid_band_mask.astype(bool),
-            compression="gzip",
-        )
-        if snapshot.scatter_tensor is not None:
-            g.create_dataset(
-                "scatter_tensor",
-                data=snapshot.scatter_tensor.astype(np.complex64),
-                compression="gzip",
-            )
+            g["frequency_tensor_cal"] = g["frequency_tensor_deembedded"]
 
         axis = h5.create_group("axis")
-        axis.create_dataset(
-            "tx_positions", data=snapshot.tx_positions.astype(np.float64)
-        )
-        axis.create_dataset(
-            "rx_positions", data=snapshot.rx_positions.astype(np.float64)
-        )
-        axis.create_dataset(
-            "tx_positions_requested",
-            data=_array_or_default(
-                snapshot.tx_positions_requested, snapshot.tx_positions
-            ).astype(np.float64),
-        )
-        axis.create_dataset(
-            "rx_positions_requested",
-            data=_array_or_default(
-                snapshot.rx_positions_requested, snapshot.rx_positions
-            ).astype(np.float64),
-        )
-        axis.create_dataset(
-            "tx_positions_actual",
-            data=_array_or_default(
-                snapshot.tx_positions_actual, snapshot.tx_positions
-            ).astype(np.float64),
-        )
-        axis.create_dataset(
-            "rx_positions_actual",
-            data=_array_or_default(
-                snapshot.rx_positions_actual, snapshot.rx_positions[None, :, :]
-            ).astype(np.float64),
-        )
-        axis.create_dataset(
-            "position_quantization_error_tx",
-            data=_array_or_default(
-                snapshot.position_quantization_error_tx,
-                np.zeros_like(snapshot.tx_positions),
-            ).astype(np.float64),
-        )
-        rx_err_fallback = np.zeros(
-            (snapshot.tx_positions.shape[0], snapshot.rx_positions.shape[0], 3),
-            dtype=np.float64,
-        )
-        axis.create_dataset(
-            "position_quantization_error_rx",
-            data=_array_or_default(
-                snapshot.position_quantization_error_rx, rx_err_fallback
-            ).astype(np.float64),
-        )
-        axis.create_dataset("time", data=snapshot.time.astype(np.float64))
-        axis.create_dataset("frequencies", data=snapshot.frequencies.astype(np.float64))
-        axis.create_dataset(
-            "fda_center_frequencies",
-            data=snapshot.fda_center_frequencies.astype(np.float64),
-        )
+        for name, value in _axes(snapshot).items():
+            axis.create_dataset(name, data=np.asarray(value, dtype=np.float64))
 
         scene = h5.create_group("scene")
         meta_scene = snapshot.metadata.get("scene", {})
@@ -135,10 +80,7 @@ def write_snapshot_h5(snapshot: Snapshot, path: str | Path) -> Path:
 
         meta = h5.create_group("metadata")
         _write_json_dataset(meta, "config", snapshot.metadata)
-        meta.create_dataset(
-            "config_yaml",
-            data=json.dumps(snapshot.metadata, ensure_ascii=False, sort_keys=True),
-        )
+        meta["config_yaml"] = meta["config"]
         meta.create_dataset(
             "adapter_version",
             data=str(snapshot.metadata.get("adapter_version", "0.1.0")),
@@ -199,51 +141,20 @@ def write_snapshot_h5(snapshot: Snapshot, path: str | Path) -> Path:
 def write_snapshot_npz(snapshot: Snapshot, path: str | Path) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        path,
+    cal = snapshot.frequency_tensor_deembedded
+    if cal is None:
+        cal = np.asarray([])
+    data: dict[str, Any] = dict(
         time_traces=snapshot.time_traces,
         frequency_tensor_raw=snapshot.frequency_tensor_raw,
-        frequency_tensor_deembedded=(
-            snapshot.frequency_tensor_deembedded
-            if snapshot.frequency_tensor_deembedded is not None
-            else np.asarray([])
-        ),
-        frequency_tensor_cal=(
-            snapshot.frequency_tensor_deembedded
-            if snapshot.frequency_tensor_deembedded is not None
-            else np.asarray([])
-        ),
+        frequency_tensor_deembedded=cal,
+        frequency_tensor_cal=cal,
         source_spectra=snapshot.source_spectra,
         valid_band_mask=snapshot.valid_band_mask,
-        tx_positions=snapshot.tx_positions,
-        rx_positions=snapshot.rx_positions,
-        tx_positions_requested=_array_or_default(
-            snapshot.tx_positions_requested, snapshot.tx_positions
-        ),
-        rx_positions_requested=_array_or_default(
-            snapshot.rx_positions_requested, snapshot.rx_positions
-        ),
-        tx_positions_actual=_array_or_default(
-            snapshot.tx_positions_actual, snapshot.tx_positions
-        ),
-        rx_positions_actual=_array_or_default(
-            snapshot.rx_positions_actual, snapshot.rx_positions[None, :, :]
-        ),
-        position_quantization_error_tx=_array_or_default(
-            snapshot.position_quantization_error_tx,
-            np.zeros_like(snapshot.tx_positions),
-        ),
-        position_quantization_error_rx=_array_or_default(
-            snapshot.position_quantization_error_rx,
-            np.zeros(
-                (snapshot.tx_positions.shape[0], snapshot.rx_positions.shape[0], 3)
-            ),
-        ),
-        time=snapshot.time,
-        frequencies=snapshot.frequencies,
-        fda_center_frequencies=snapshot.fda_center_frequencies,
+        **_axes(snapshot),
         metadata=json.dumps(snapshot.metadata, ensure_ascii=False, sort_keys=True),
     )
+    np.savez_compressed(path, **data)
     return path
 
 
@@ -255,3 +166,15 @@ def write_processed_snapshot(
     if export_npz:
         paths["npz"] = write_snapshot_npz(snapshot, processed_dir / "snapshot.npz")
     return paths
+
+
+def read_json_dataset(h5: h5py.File, path: str, default: Any = None) -> Any:
+    if path not in h5:
+        return default
+    raw = h5[path][()]
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    try:
+        return json.loads(str(raw))
+    except json.JSONDecodeError:
+        return default

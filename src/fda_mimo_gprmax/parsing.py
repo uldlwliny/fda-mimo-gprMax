@@ -92,36 +92,47 @@ def _read_source_position(h5: h5py.File) -> tuple[np.ndarray | None, list[str]]:
     return None, warnings
 
 
-def inspect_output(path: str | Path) -> OutputInfo:
+def inspect_output(
+    path: str | Path, component: str | None = None, expected_nrx: int | None = None
+) -> OutputInfo:
     path = Path(path)
     if not path.exists():
         raise OutputParseError(f"output file does not exist: {path}")
-    warnings: list[str] = []
     with h5py.File(path, "r") as h5:
-        try:
-            iterations = int(h5.attrs["Iterations"])
-            dt = float(h5.attrs["dt"])
-            nrx = int(h5.attrs["nrx"])
-        except KeyError as exc:
-            raise OutputParseError(f"missing required gprMax attribute {exc!s} in {path}") from exc
-        version = str(_decode_attr(h5.attrs.get("gprMax", "unknown")))
-        attrs = _attrs_dict(h5)
-        components: dict[int, list[str]] = {}
-        positions: list[list[float]] = []
-        for rx in range(1, nrx + 1):
-            group_name = f"/rxs/rx{rx}"
-            if group_name not in h5:
-                raise OutputParseError(f"missing receiver group {group_name} in {path}")
-            group = h5[group_name]
-            components[rx - 1] = sorted(list(group.keys()))
-            pos = _position_from_attrs(group.attrs)
-            if pos is None:
-                warnings.append(f"actual receiver position missing for rx{rx} in {path}")
-                positions.append([np.nan, np.nan, np.nan])
-            else:
-                positions.append([float(v) for v in pos])
-        source_position, source_warnings = _read_source_position(h5)
-        warnings.extend(source_warnings)
+        info = _inspect(h5, path)
+        if component is not None:
+            _receiver_datasets(h5, info, component, expected_nrx)
+        return info
+
+
+def _inspect(h5: h5py.File, path: Path) -> OutputInfo:
+    warnings: list[str] = []
+    try:
+        iterations = int(h5.attrs["Iterations"])
+        dt = float(h5.attrs["dt"])
+        nrx = int(h5.attrs["nrx"])
+    except KeyError as exc:
+        raise OutputParseError(f"missing required gprMax attribute {exc!s} in {path}") from exc
+    if iterations <= 0 or nrx <= 0 or dt <= 0 or not np.isfinite(dt):
+        raise OutputParseError(f"invalid Iterations, nrx or dt in {path}")
+    version = str(_decode_attr(h5.attrs.get("gprMax", "unknown")))
+    attrs = _attrs_dict(h5)
+    components: dict[int, list[str]] = {}
+    positions: list[list[float]] = []
+    for rx in range(1, nrx + 1):
+        group_name = f"/rxs/rx{rx}"
+        if group_name not in h5:
+            raise OutputParseError(f"missing receiver group {group_name} in {path}")
+        group = h5[group_name]
+        components[rx - 1] = sorted(list(group.keys()))
+        pos = _position_from_attrs(group.attrs)
+        if pos is None:
+            warnings.append(f"actual receiver position missing for rx{rx} in {path}")
+            positions.append([np.nan, np.nan, np.nan])
+        else:
+            positions.append([float(v) for v in pos])
+    source_position, source_warnings = _read_source_position(h5)
+    warnings.extend(source_warnings)
     return OutputInfo(
         path=path,
         iterations=iterations,
@@ -136,43 +147,47 @@ def inspect_output(path: str | Path) -> OutputInfo:
     )
 
 
-def extract_component(path: str | Path, component: str, expected_nrx: int | None = None, tx_index: int = 0) -> TxTrace:
-    path = Path(path)
-    info = inspect_output(path)
+def _receiver_datasets(h5, info, component, expected_nrx):
+    path = info.path
     if expected_nrx is not None and info.nrx != expected_nrx:
         raise OutputParseError(f"receiver count mismatch in {path}: expected {expected_nrx}, got {info.nrx}")
-    traces: list[np.ndarray] = []
-    hdf5_attrs: dict[str, Any] = dict(info.attrs)
+    datasets = []
+    for rx, available in info.available_components.items():
+        key = f"/rxs/rx{rx + 1}/{component}"
+        if component not in available:
+            raise OutputParseError(f"missing dataset {key} in {path}; available={available}")
+        dataset = h5[key]
+        if dataset.ndim != 1:
+            raise OutputParseError(f"dataset {key} in {path} must be 1-D")
+        if len(dataset) != info.iterations:
+            raise OutputParseError(f"trace length {len(dataset)} does not match Iterations {info.iterations} in {path}")
+        datasets.append(dataset)
+    return datasets
+
+
+def extract_component(path: str | Path, component: str, expected_nrx: int | None = None, tx_index: int = 0) -> TxTrace:
+    path = Path(path)
+    if not path.exists():
+        raise OutputParseError(f"output file does not exist: {path}")
     with h5py.File(path, "r") as h5:
-        attrs = {str(k): _decode_attr(v) for k, v in h5.attrs.items()}
-        for rx in range(1, info.nrx + 1):
-            ds = f"/rxs/rx{rx}/{component}"
-            if ds not in h5:
-                available = sorted(list(h5[f"/rxs/rx{rx}"].keys())) if f"/rxs/rx{rx}" in h5 else []
-                raise OutputParseError(f"missing dataset {ds} in {path}; available={available}")
-            arr = np.asarray(h5[ds], dtype=np.float64)
-            if arr.ndim != 1:
-                raise OutputParseError(f"dataset {ds} in {path} must be 1-D")
-            traces.append(arr)
-    lengths = {len(arr) for arr in traces}
-    if len(lengths) != 1:
-        raise OutputParseError(f"inconsistent trace lengths in {path}: {sorted(lengths)}")
-    lt = lengths.pop()
-    if lt != info.iterations:
-        raise OutputParseError(f"trace length {lt} does not match Iterations {info.iterations} in {path}")
-    time = np.arange(lt, dtype=np.float64) * info.dt
+        info = _inspect(h5, path)
+        datasets = _receiver_datasets(h5, info, component, expected_nrx)
+        traces = np.empty((info.nrx, info.iterations), dtype=np.float64)
+        for dataset, row in zip(datasets, traces, strict=True):
+            dataset.read_direct(row)
+    time = np.arange(info.iterations, dtype=np.float64) * info.dt
     return TxTrace(
         tx_index=tx_index,
         path=path,
         component=component,
-        traces=np.stack(traces, axis=0),
+        traces=traces,
         dt=info.dt,
         time=time,
         receiver_positions=info.receiver_positions,
-        attrs=attrs,
+        attrs=info.attrs,
         source_position_actual=info.source_position,
         receiver_positions_actual=info.receiver_positions,
-        hdf5_attrs=hdf5_attrs,
+        hdf5_attrs=dict(info.attrs),
         warnings=info.warnings,
     )
 
